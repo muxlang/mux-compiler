@@ -43,6 +43,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static IDENTIFIER_TYPE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 type GenericBound = (String, Vec<Type>);
 type GenericBounds = Vec<GenericBound>;
 type ResolvedInterface = (Vec<Type>, HashMap<String, MethodSig>);
@@ -1596,6 +1601,7 @@ impl SemanticAnalyzer {
                 op_span,
                 ..
             } => self.resolve_binary_expression_type(left, right, op, op_span, expr.span),
+            ExpressionKind::Unary { postfix: false, .. } => self.prefix_expression_type(expr),
             ExpressionKind::Unary {
                 expr, op, op_span, ..
             } => self.resolve_unary_expression_type(expr, op, op_span),
@@ -2139,52 +2145,91 @@ impl SemanticAnalyzer {
         Ok(())
     }
 
+    fn prefix_expression_type(
+        &mut self,
+        expression: &ExpressionNode,
+    ) -> Result<Type, SemanticError> {
+        let mut operators = Vec::new();
+        let mut current = expression;
+        let mut known_type = None;
+        while let ExpressionKind::Unary {
+            expr,
+            op,
+            op_span,
+            postfix: false,
+        } = &current.kind
+        {
+            if *op == UnaryOp::Not {
+                known_type = Some(Type::Primitive(crate::ast::PrimitiveType::Bool));
+                break;
+            }
+            operators.push((expr.as_ref(), op, op_span));
+            current = expr;
+        }
+        let mut operand_type = match known_type {
+            Some(type_) => type_,
+            None => self.get_expression_type(current)?,
+        };
+        for (operand, op, op_span) in operators.into_iter().rev() {
+            if matches!(op, UnaryOp::Incr | UnaryOp::Decr) {
+                self.check_not_modifying_constant(operand, op_span)?;
+            }
+            operand_type = Self::unary_type_from_operand(operand_type, op, op_span)?;
+        }
+        Ok(operand_type)
+    }
+
     fn resolve_unary_expression_type(
         &mut self,
         expr: &ExpressionNode,
         op: &UnaryOp,
         op_span: &Span,
     ) -> Result<Type, SemanticError> {
+        if *op == UnaryOp::Not {
+            return Ok(Type::Primitive(crate::ast::PrimitiveType::Bool));
+        }
+        if matches!(op, UnaryOp::Incr | UnaryOp::Decr) {
+            self.check_not_modifying_constant(expr, op_span)?;
+        }
+        let operand_type = self.get_expression_type(expr)?;
+        Self::unary_type_from_operand(operand_type, op, op_span)
+    }
+
+    fn unary_type_from_operand(
+        operand_type: Type,
+        op: &UnaryOp,
+        op_span: &Span,
+    ) -> Result<Type, SemanticError> {
         match op {
-            UnaryOp::Use => {
-                let operand_type = self.get_expression_type(expr)?;
-                match operand_type {
-                    Type::Result(payload, _) | Type::Optional(payload) => Ok(*payload),
-                    other => Err(SemanticError::with_help(
-                        DiagnosticCode::InvalidOperation,
-                        format!(
-                            "'use' requires result or optional, found {}",
-                            format_type(&other)
-                        ),
-                        *op_span,
-                        "Apply 'use' to a fallible or optional expression.",
-                    )),
-                }
-            }
+            UnaryOp::Use => match operand_type {
+                Type::Result(payload, _) | Type::Optional(payload) => Ok(*payload),
+                other => Err(SemanticError::with_help(
+                    DiagnosticCode::InvalidOperation,
+                    format!(
+                        "'use' requires result or optional, found {}",
+                        format_type(&other)
+                    ),
+                    *op_span,
+                    "Apply 'use' to a fallible or optional expression.",
+                )),
+            },
             UnaryOp::Not => Ok(Type::Primitive(crate::ast::PrimitiveType::Bool)),
-            UnaryOp::Neg => {
-                let operand_type = self.get_expression_type(expr)?;
-                match operand_type {
-                    Type::Primitive(
-                        crate::ast::PrimitiveType::Int | crate::ast::PrimitiveType::Float,
-                    ) => Ok(operand_type),
-                    _ => Err(SemanticError::with_help(
-                        DiagnosticCode::InvalidOperation,
-                        format!(
-                            "Negation operator '-' requires a numeric operand, found {}",
-                            format_type(&operand_type)
-                        ),
-                        *op_span,
-                        "The unary '-' operator can only be applied to int or float values",
-                    )),
-                }
-            }
-            UnaryOp::Ref => {
-                let operand_type = self.get_expression_type(expr)?;
-                Ok(Type::Reference(Box::new(operand_type)))
-            }
+            UnaryOp::Neg => match operand_type {
+                Type::Primitive(
+                    crate::ast::PrimitiveType::Int | crate::ast::PrimitiveType::Float,
+                ) => Ok(operand_type),
+                _ => Err(SemanticError::with_help(
+                    DiagnosticCode::InvalidOperation,
+                    format!(
+                        "Negation operator '-' requires a numeric operand, found {}",
+                        format_type(&operand_type)
+                    ),
+                    *op_span,
+                    "The unary '-' operator can only be applied to int or float values",
+                )),
+            },
+            UnaryOp::Ref => Ok(Type::Reference(Box::new(operand_type))),
             UnaryOp::Deref => {
-                let operand_type = self.get_expression_type(expr)?;
                 if let Type::Reference(inner) = operand_type {
                     Ok(*inner)
                 } else {
@@ -2199,22 +2244,18 @@ impl SemanticAnalyzer {
                     ))
                 }
             }
-            UnaryOp::Incr | UnaryOp::Decr => {
-                self.check_not_modifying_constant(expr, op_span)?;
-                let operand_type = self.get_expression_type(expr)?;
-                match operand_type {
-                    Type::Primitive(crate::ast::PrimitiveType::Int) => Ok(operand_type),
-                    _ => Err(SemanticError::with_help(
-                        DiagnosticCode::InvalidOperation,
-                        format!(
-                            "Increment/decrement operators require an int operand, found {}",
-                            format_type(&operand_type)
-                        ),
-                        *op_span,
-                        "The '++' and '--' operators can only be applied to int variables",
-                    )),
-                }
-            }
+            UnaryOp::Incr | UnaryOp::Decr => match operand_type {
+                Type::Primitive(crate::ast::PrimitiveType::Int) => Ok(operand_type),
+                _ => Err(SemanticError::with_help(
+                    DiagnosticCode::InvalidOperation,
+                    format!(
+                        "Increment/decrement operators require an int operand, found {}",
+                        format_type(&operand_type)
+                    ),
+                    *op_span,
+                    "The '++' and '--' operators can only be applied to int variables",
+                )),
+            },
         }
     }
 
@@ -2761,6 +2802,8 @@ impl SemanticAnalyzer {
         name: &str,
         span: Span,
     ) -> Result<Type, SemanticError> {
+        #[cfg(test)]
+        IDENTIFIER_TYPE_LOOKUPS.with(|count| count.set(count.get() + 1));
         if name == "self" {
             if let Some(self_type) = &self.current_self_type {
                 return Ok(self_type.clone());

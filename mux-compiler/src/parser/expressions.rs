@@ -201,8 +201,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary_parsed(&mut self) -> ParserResult<ParsedExpression> {
-        let start = self.current;
-        if let Some(op_token) = self.consume_if_unary_operator() {
+        let mut prefixes = Vec::new();
+        while let Some(op_token) = self.consume_if_unary_operator() {
             // Reject prefix ++ and --
             if matches!(op_token.token_type, TokenType::Incr | TokenType::Decr) {
                 return Err(ParserError::with_help(
@@ -212,7 +212,11 @@ impl<'a> Parser<'a> {
                     "Place the operator after the variable: 'x++' or 'x--' instead of '++x' or '--x'",
                 ));
             }
-            let expr = self.parse_precedence_parsed(Precedence::Unary)?;
+            prefixes.push((self.current - 1, op_token));
+        }
+        let primary = self.parse_primary_parsed()?;
+        let mut expr = self.parse_postfix_operators_parsed(primary)?;
+        for (start, op_token) in prefixes.into_iter().rev() {
             let expr_span = expr.span;
             if let (Some(operator), Some(operand)) =
                 (op_token.span.byte_range, expr_span.byte_range)
@@ -232,15 +236,13 @@ impl<'a> Parser<'a> {
             if span.byte_range.is_none() {
                 self.record_syntax_node(SyntaxKind::UnaryExpression, start, self.current);
             }
-            Ok(ParsedExpression {
+            expr = ParsedExpression {
                 span,
                 event_start: 0,
                 generic_target: None,
-            })
-        } else {
-            let expr = self.parse_primary_parsed()?;
-            self.parse_postfix_operators_parsed(expr)
+            };
         }
+        Ok(expr)
     }
 
     fn parse_collection_literal_parsed(

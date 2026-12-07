@@ -322,7 +322,10 @@ fn collect_identifiers(
             collect_identifiers(left, fields, found, contains_lambda);
             collect_identifiers(right, fields, found, contains_lambda);
         }
-        ExpressionKind::Unary { expr, .. } | ExpressionKind::FieldAccess { expr, .. } => {
+        ExpressionKind::Unary { expr, .. } => {
+            collect_identifiers(expr, fields, found, contains_lambda);
+        }
+        ExpressionKind::FieldAccess { expr, .. } => {
             collect_identifiers(expr, fields, found, contains_lambda);
         }
         ExpressionKind::Call { func, args } => {
