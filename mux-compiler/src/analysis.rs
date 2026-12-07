@@ -313,6 +313,205 @@ mod tests {
     }
 
     #[test]
+    fn prefix_chains_keep_types_and_inner_error_spans() {
+        let valid = "func main() returns void {\n    auto truth = !!!!true\n    auto number = - - 1\n    return\n}\n";
+        let analysis = analyze_source(Path::new("/tmp/mux-lsp-analysis/prefix-valid.mux"), valid);
+        assert!(
+            analysis
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.level != Level::Error),
+            "{:?}",
+            analysis.diagnostics
+        );
+
+        let invalid = "func main() returns void {\n    auto bad = !!1\n    return\n}\n";
+        let analysis = analyze_source(
+            Path::new("/tmp/mux-lsp-analysis/prefix-invalid.mux"),
+            invalid,
+        );
+        let errors = analysis
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.level == Level::Error)
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, DiagnosticCode::InvalidOperation);
+        let inner_bang = invalid.find("!!1").unwrap() + 1;
+        assert_eq!(
+            errors[0].labels[0].span.byte_range,
+            Some(crate::lexer::ByteRange::new(inner_bang, inner_bang + 1))
+        );
+
+        let mixed = "func main() returns void {\n    auto bad = - !true\n    return\n}\n";
+        let analysis = analyze_source(Path::new("/tmp/mux-lsp-analysis/prefix-mixed.mux"), mixed);
+        let errors = analysis
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.level == Level::Error)
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, DiagnosticCode::InvalidOperation);
+        let minus = mixed.find("- !true").unwrap();
+        assert_eq!(
+            errors[0].labels[0].span.byte_range,
+            Some(crate::lexer::ByteRange::new(minus, minus + 1))
+        );
+    }
+
+    #[test]
+    fn prefix_type_reuse_preserves_references_and_diagnostics() {
+        let source = "func main() returns void {\n    int value = 2\n    int result = - - value\n    return\n}\n";
+        crate::semantics::IDENTIFIER_TYPE_LOOKUPS.with(|count| count.set(0));
+        let analysis = analyze_source(Path::new("/tmp/mux-lsp-analysis/prefix-refs.mux"), source);
+        let value_references = analysis
+            .resolved_identifiers
+            .iter()
+            .filter(|reference| reference.name == "value")
+            .collect::<Vec<_>>();
+        let lookups = crate::semantics::IDENTIFIER_TYPE_LOOKUPS.with(|count| count.get());
+        assert_eq!(
+            lookups, 2,
+            "one validation lookup and one declaration lookup"
+        );
+        assert_eq!(
+            value_references.len(),
+            3,
+            "the baseline records three editor references"
+        );
+        assert!(value_references.windows(2).all(|pair| pair[0] == pair[1]));
+        let usage = source.find("value\n    return").unwrap();
+        assert!(value_references.iter().all(|reference| {
+            reference.usage.byte_range
+                == Some(crate::lexer::ByteRange::new(usage, usage + "value".len()))
+        }));
+        assert_eq!(
+            analysis
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>(),
+            vec![DiagnosticCode::UnusedBinding]
+        );
+        let result = source.find("result =").unwrap();
+        assert_eq!(
+            analysis.diagnostics[0].labels[0].span.byte_range,
+            Some(crate::lexer::ByteRange::new(
+                result,
+                result + "result".len()
+            ))
+        );
+
+        let longer = format!(
+            "func main() returns void {{\n    int value = 2\n    int result = {}value\n    return\n}}\n",
+            "- ".repeat(32)
+        );
+        crate::semantics::IDENTIFIER_TYPE_LOOKUPS.with(|count| count.set(0));
+        let analysis = analyze_source(Path::new("/tmp/mux-lsp-analysis/prefix-long.mux"), &longer);
+        assert_eq!(
+            crate::semantics::IDENTIFIER_TYPE_LOOKUPS.with(|count| count.get()),
+            2
+        );
+        assert_eq!(
+            analysis
+                .resolved_identifiers
+                .iter()
+                .filter(|reference| reference.name == "value")
+                .count(),
+            33
+        );
+
+        let truth = "func main() returns void {\n    bool value = true\n    bool result = !!value\n    return\n}\n";
+        crate::semantics::IDENTIFIER_TYPE_LOOKUPS.with(|count| count.set(0));
+        let analysis = analyze_source(Path::new("/tmp/mux-lsp-analysis/prefix-not.mux"), truth);
+        assert_eq!(
+            crate::semantics::IDENTIFIER_TYPE_LOOKUPS.with(|count| count.get()),
+            1
+        );
+        assert_eq!(
+            analysis
+                .resolved_identifiers
+                .iter()
+                .filter(|reference| reference.name == "value")
+                .count(),
+            1
+        );
+
+        let invalid = "func main() returns void {\n    int value = 2\n    int result = - *value\n    return\n}\n";
+        crate::semantics::IDENTIFIER_TYPE_LOOKUPS.with(|count| count.set(0));
+        let analysis = analyze_source(Path::new("/tmp/mux-lsp-analysis/prefix-deref.mux"), invalid);
+        assert_eq!(
+            crate::semantics::IDENTIFIER_TYPE_LOOKUPS.with(|count| count.get()),
+            1
+        );
+        assert_eq!(
+            analysis
+                .resolved_identifiers
+                .iter()
+                .filter(|reference| reference.name == "value")
+                .count(),
+            2
+        );
+        let errors = analysis
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.level == Level::Error)
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, DiagnosticCode::InvalidOperation);
+        let star = invalid.find("*value").unwrap();
+        assert_eq!(
+            errors[0].labels[0].span.byte_range,
+            Some(crate::lexer::ByteRange::new(star, star + 1))
+        );
+    }
+
+    #[test]
+    fn mixed_expression_warnings_keep_order_spans_and_editor_references() {
+        let source = "func main() returns void {\n    bool left = true\n    bool right = false\n    bool result = (left && true) || (right || false)\n    return\n}\n";
+        let analysis = analyze_source(
+            Path::new("/tmp/mux-lsp-analysis/mixed-warnings.mux"),
+            source,
+        );
+        let warnings = analysis
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == DiagnosticCode::RedundantConstruct)
+            .collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 2, "{:?}", analysis.diagnostics);
+        for (warning, text) in warnings.iter().zip(["left && true", "right || false"]) {
+            let start = source.find(text).unwrap();
+            assert_eq!(
+                warning.labels[0].span.byte_range,
+                Some(crate::lexer::ByteRange::new(start, start + text.len()))
+            );
+        }
+        assert_eq!(
+            analysis
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>(),
+            vec![
+                DiagnosticCode::UnusedBinding,
+                DiagnosticCode::RedundantConstruct,
+                DiagnosticCode::RedundantConstruct,
+            ]
+        );
+        for name in ["left", "right"] {
+            let usage = source
+                .find(&format!("{name} ||"))
+                .or_else(|| source.find(&format!("{name} &&")))
+                .unwrap();
+            assert!(analysis.resolved_identifiers.iter().any(|reference| {
+                reference.name == name
+                    && reference.usage.byte_range
+                        == Some(crate::lexer::ByteRange::new(usage, usage + name.len()))
+            }));
+        }
+    }
+
+    #[test]
     fn resolved_import_references_keep_their_source_file() {
         let root = Path::new("/tmp/mux-lsp-analysis/main.mux");
         let imported = Path::new("/tmp/mux-lsp-analysis/tools.mux");

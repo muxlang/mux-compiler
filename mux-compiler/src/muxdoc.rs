@@ -366,6 +366,30 @@ fn collect_declarations(
     parent: &str,
     api: bool,
 ) {
+    let mut pending = vec![(node, parent.to_owned(), api)];
+    while let Some((node, parent, api)) = pending.pop() {
+        let (child_parent, child_api) = collect_declaration_node(source, node, out, &parent, api);
+        pending.extend(
+            node.children()
+                .iter()
+                .rev()
+                .filter_map(|child| match child {
+                    SyntaxElement::Node(child) => {
+                        Some((child.as_ref(), child_parent.clone(), child_api))
+                    }
+                    SyntaxElement::Token(_) => None,
+                }),
+        );
+    }
+}
+
+fn collect_declaration_node(
+    source: &str,
+    node: &SyntaxNode,
+    out: &mut Vec<DocumentedDeclaration>,
+    parent: &str,
+    api: bool,
+) -> (String, bool) {
     let data = node.lowering_data();
     let (kind, name_range, parameters, returns_void) = match data {
         Some(AstLoweringData::Function {
@@ -414,12 +438,7 @@ fn collect_declarations(
             (DeclarationKind::Test, *name, Vec::new(), false)
         }
         _ => {
-            for child in node.children() {
-                if let SyntaxElement::Node(child) = child {
-                    collect_declarations(source, child, out, parent, api);
-                }
-            }
-            return;
+            return (parent.to_owned(), api);
         }
     };
     let mut child_parent = parent.to_owned();
@@ -481,21 +500,26 @@ fn collect_declarations(
             doc: None,
         });
     }
-    for child in node.children() {
-        if let SyntaxElement::Node(child) = child {
-            collect_declarations(source, child, out, &child_parent, child_api);
-        }
-    }
+    (child_parent, child_api)
 }
 
 fn find_node(node: &SyntaxNode, range: ByteRange) -> Option<&SyntaxNode> {
-    if node.range() == range {
-        return Some(node);
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if node.range() == range {
+            return Some(node);
+        }
+        pending.extend(
+            node.children()
+                .iter()
+                .rev()
+                .filter_map(|child| match child {
+                    SyntaxElement::Node(child) => Some(child.as_ref()),
+                    SyntaxElement::Token(_) => None,
+                }),
+        );
     }
-    node.children().iter().find_map(|child| match child {
-        SyntaxElement::Node(child) => find_node(child, range),
-        SyntaxElement::Token(_) => None,
-    })
+    None
 }
 
 fn is_doc_token(kind: &TokenType, text: &str) -> bool {

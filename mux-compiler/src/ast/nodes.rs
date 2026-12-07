@@ -1,3 +1,5 @@
+mod cleanup;
+
 use crate::lexer::Span;
 
 use super::Spanned;
@@ -149,6 +151,24 @@ pub struct StatementNode {
     pub span: Span,
 }
 
+impl StatementNode {
+    #[must_use]
+    pub fn into_kind(mut self) -> StatementKind {
+        self.take_kind()
+    }
+
+    pub(crate) fn into_block_or_single(mut self) -> Vec<Self> {
+        if let StatementKind::Block(body) = &mut self.kind {
+            return std::mem::take(body);
+        }
+        vec![self]
+    }
+
+    fn take_kind(&mut self) -> StatementKind {
+        std::mem::replace(&mut self.kind, StatementKind::Break)
+    }
+}
+
 impl Spanned for StatementNode {
     fn span(&self) -> &Span {
         &self.span
@@ -178,7 +198,7 @@ pub enum ExpressionKind {
     Unary {
         op: UnaryOp,
         op_span: Span,
-        expr: Box<ExpressionNode>,
+        expr: UnaryOperand,
         postfix: bool,
     },
     Call {
@@ -236,6 +256,59 @@ pub struct ExpressionNode {
     pub span: Span,
 }
 
+impl ExpressionNode {
+    #[must_use]
+    pub fn into_kind(mut self) -> ExpressionKind {
+        self.take_kind()
+    }
+
+    fn take_kind(&mut self) -> ExpressionKind {
+        std::mem::replace(&mut self.kind, ExpressionKind::None)
+    }
+}
+
+/// Owns a unary operand that the AST cleanup can take before dropping its node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnaryOperand {
+    inner: Box<ExpressionNode>,
+    #[cfg(test)]
+    drop_counter: Option<std::rc::Rc<std::cell::Cell<usize>>>,
+}
+
+impl UnaryOperand {
+    #[must_use]
+    pub fn new(expr: ExpressionNode) -> Self {
+        Self {
+            inner: Box::new(expr),
+            #[cfg(test)]
+            drop_counter: None,
+        }
+    }
+}
+
+impl std::ops::Deref for UnaryOperand {
+    type Target = ExpressionNode;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl AsRef<ExpressionNode> for UnaryOperand {
+    fn as_ref(&self) -> &ExpressionNode {
+        self
+    }
+}
+
+#[cfg(test)]
+impl Drop for UnaryOperand {
+    fn drop(&mut self) {
+        if let Some(counter) = &self.drop_counter {
+            counter.set(counter.get() + 1);
+        }
+    }
+}
+
 impl Spanned for ExpressionNode {
     fn span(&self) -> &Span {
         &self.span
@@ -270,4 +343,108 @@ pub struct FunctionNode {
     pub span: Span,
     pub is_common: bool,
     pub where_clause: Option<WhereClause>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExpressionKind, ExpressionNode, UnaryOperand};
+    use crate::ast::{BinaryOp, UnaryOp};
+    use crate::lexer::Span;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn prefix_chain(depth: usize, drops: &Rc<Cell<usize>>) -> ExpressionNode {
+        let mut expression = ExpressionNode::from("value");
+        for _ in 0..depth {
+            let mut operand = UnaryOperand::new(expression);
+            operand.drop_counter = Some(Rc::clone(drops));
+            expression = ExpressionNode {
+                kind: ExpressionKind::Unary {
+                    op: UnaryOp::Not,
+                    op_span: Span::default(),
+                    expr: operand,
+                    postfix: false,
+                },
+                span: Span::default(),
+            };
+        }
+        expression
+    }
+
+    #[test]
+    fn unary_operands_drop_once_in_chains_and_mixed_expressions() {
+        let drops = Rc::new(Cell::new(0));
+        drop(prefix_chain(64, &drops));
+        assert_eq!(drops.get(), 64);
+
+        let mixed = ExpressionNode {
+            kind: ExpressionKind::Binary {
+                left: Box::new(prefix_chain(3, &drops)),
+                op: BinaryOp::LogicalAnd,
+                op_span: Span::default(),
+                right: Box::new(prefix_chain(5, &drops)),
+            },
+            span: Span::default(),
+        };
+        drop(mixed);
+        assert_eq!(drops.get(), 72);
+    }
+
+    #[test]
+    fn drops_mixed_expressions_across_statement_bodies() {
+        use super::{MatchArm, Param, StatementKind, StatementNode, WhereClause};
+        use crate::ast::{PatternNode, PrimitiveType};
+
+        const LAYERS: usize = 8;
+        let drops = Rc::new(Cell::new(0));
+        let mut expression = ExpressionNode::from("value");
+
+        for _ in 0..LAYERS {
+            let binary = ExpressionNode {
+                kind: ExpressionKind::Binary {
+                    left: Box::new(prefix_chain(1, &drops)),
+                    op: BinaryOp::LogicalAnd,
+                    op_span: Span::default(),
+                    right: Box::new(expression),
+                },
+                span: Span::default(),
+            };
+            expression = ExpressionNode {
+                kind: ExpressionKind::Lambda {
+                    params: vec![Param {
+                        name: "value".to_string(),
+                        name_span: Span::default(),
+                        type_: PrimitiveType::Bool.into(),
+                        default_value: Some(prefix_chain(1, &drops)),
+                    }],
+                    return_type: PrimitiveType::Bool.into(),
+                    body: vec![StatementNode {
+                        kind: StatementKind::Match {
+                            expr: prefix_chain(1, &drops),
+                            arms: vec![MatchArm {
+                                pattern: PatternNode::Wildcard,
+                                guard: Some(prefix_chain(1, &drops)),
+                                body: vec![StatementNode {
+                                    kind: StatementKind::Block(vec![StatementNode {
+                                        kind: StatementKind::Return(Some(binary)),
+                                        span: Span::default(),
+                                    }]),
+                                    span: Span::default(),
+                                }],
+                            }],
+                        },
+                        span: Span::default(),
+                    }],
+                    where_clause: Some(WhereClause {
+                        predicates: vec![prefix_chain(1, &drops)],
+                        span: Span::default(),
+                    }),
+                },
+                span: Span::default(),
+            };
+        }
+
+        drop(StatementNode::from(expression));
+        assert_eq!(drops.get(), LAYERS * 5);
+    }
 }

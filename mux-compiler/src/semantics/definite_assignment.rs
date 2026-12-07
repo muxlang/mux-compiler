@@ -213,8 +213,8 @@ fn read_in_expression<'a>(expr: &'a ExpressionNode, name: &str) -> Option<&'a Ex
         ExpressionKind::Binary { left, right, .. } => {
             read_in_expression(left, name).or_else(|| read_in_expression(right, name))
         }
-        ExpressionKind::Unary { expr: inner, .. }
-        | ExpressionKind::FieldAccess { expr: inner, .. }
+        ExpressionKind::Unary { expr: inner, .. } => read_in_expression(inner, name),
+        ExpressionKind::FieldAccess { expr: inner, .. }
         | ExpressionKind::Slice { expr: inner, .. } => read_in_expression(inner, name),
         ExpressionKind::Call { func, args } => read_in_expression(func, name)
             .or_else(|| args.iter().find_map(|a| read_in_expression(a, name))),

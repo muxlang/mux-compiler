@@ -46,11 +46,9 @@ impl SemanticAnalyzer {
                 }
                 Ok(())
             }
+            ExpressionKind::Unary { postfix: false, .. } => self.analyze_prefix_chain(expr),
             ExpressionKind::Unary {
-                expr,
-                op,
-                op_span,
-                postfix: _,
+                expr, op, op_span, ..
             } => self.analyze_unary_expr(expr, op, *op_span),
             ExpressionKind::Call { func, args } => self.analyze_call_expr(expr, func, args),
             ExpressionKind::FieldAccess { expr: base, .. } => {
@@ -289,13 +287,94 @@ impl SemanticAnalyzer {
         op_span: Span,
     ) -> Result<(), SemanticError> {
         self.analyze_expression(expr)?;
+        self.validate_unary_expr(expr, op, op_span)
+    }
+
+    fn analyze_prefix_chain(&mut self, expression: &ExpressionNode) -> Result<(), SemanticError> {
+        let mut operators = Vec::new();
+        let mut current = expression;
+        while let ExpressionKind::Unary {
+            expr,
+            op,
+            op_span,
+            postfix: false,
+        } = &current.kind
+        {
+            operators.push((expr.as_ref(), op, *op_span));
+            current = expr;
+        }
+        self.analyze_expression(current)?;
+        // Other operands and operators can update more than the identifier
+        // reference list during type lookup or validation.
+        let can_reuse_type = matches!(
+            current.kind,
+            ExpressionKind::Identifier(_) | ExpressionKind::Literal(_) | ExpressionKind::None
+        ) && operators.iter().all(|(_, op, _)| {
+            matches!(
+                op,
+                UnaryOp::Not | UnaryOp::Neg | UnaryOp::Use | UnaryOp::Deref
+            )
+        });
+        if can_reuse_type {
+            return self.validate_simple_prefix_chain(current, operators);
+        }
+        for (operand, op, op_span) in operators.into_iter().rev() {
+            self.validate_unary_expr(operand, op, op_span)?;
+        }
+        Ok(())
+    }
+
+    fn validate_simple_prefix_chain(
+        &mut self,
+        innermost: &ExpressionNode,
+        operators: Vec<(&ExpressionNode, &UnaryOp, Span)>,
+    ) -> Result<(), SemanticError> {
+        let before_references = self.editor_references.len();
+        let mut operand_type = self.get_expression_type(innermost)?;
+        let lookup_references = self.editor_references[before_references..].to_vec();
+        let mut found_inner_not = false;
+        let mut previous_operator = None;
+        for (operand, op, op_span) in operators.into_iter().rev() {
+            if let Some((previous_op, previous_span)) = previous_operator {
+                // A lookup through this operand used to record the same inner
+                // identifier again. Type lookup stops at an inner `!`.
+                if !found_inner_not {
+                    self.editor_references
+                        .extend(lookup_references.iter().cloned());
+                }
+                operand_type =
+                    Self::unary_type_from_operand(operand_type, previous_op, &previous_span)?;
+            }
+            self.validate_unary_type(operand, op, op_span, &operand_type)?;
+            found_inner_not |= *op == UnaryOp::Not;
+            previous_operator = Some((op, op_span));
+        }
+        Ok(())
+    }
+
+    fn validate_unary_expr(
+        &mut self,
+        expr: &ExpressionNode,
+        op: &UnaryOp,
+        op_span: Span,
+    ) -> Result<(), SemanticError> {
         let operand_type = self.get_expression_type(expr)?;
+        self.validate_unary_type(expr, op, op_span, &operand_type)
+    }
+
+    fn validate_unary_type(
+        &mut self,
+        expr: &ExpressionNode,
+        op: &UnaryOp,
+        op_span: Span,
+        operand_type: &Type,
+    ) -> Result<(), SemanticError> {
         match op {
-            UnaryOp::Use => self.validate_use_expression(&operand_type, op_span),
-            UnaryOp::Not => self.check_not_operator_type(&operand_type, op_span),
-            UnaryOp::Neg => self.check_neg_operator_type(&operand_type, op_span),
+            UnaryOp::Use => self.validate_use_expression(operand_type, op_span),
+            UnaryOp::Not => self.check_not_operator_type(operand_type, op_span),
+            UnaryOp::Neg => self.check_neg_operator_type(operand_type, op_span),
             UnaryOp::Incr | UnaryOp::Decr => {
-                self.check_incr_decr_operator_type(&operand_type, op_span)?;
+                self.check_incr_decr_operator_type(operand_type, op_span)?;
                 self.check_incr_decr_const_modification(expr, op_span)
             }
             UnaryOp::Ref => {

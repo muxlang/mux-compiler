@@ -193,7 +193,7 @@ mod tests {
             kind: ExpressionKind::Unary {
                 op,
                 op_span: Span::default(),
-                expr: Box::new(expr),
+                expr: crate::ast::nodes::UnaryOperand::new(expr),
                 postfix: false,
             },
             span: Span::default(),
