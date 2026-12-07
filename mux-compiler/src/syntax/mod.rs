@@ -522,6 +522,7 @@ pub struct SyntaxTree {
     source: Arc<SourceText>,
     tokens: Vec<SyntaxToken>,
     root: SyntaxNode,
+    build_error: bool,
 }
 
 /// Structured source information for a top-level test declaration.
@@ -632,8 +633,16 @@ pub fn parse_source(input: &str) -> ParseOutput {
     drop(parser);
     let mut errors: Vec<_> = lexed.errors.into_iter().map(FrontendError::Lexer).collect();
     errors.extend(parser_errors.into_iter().map(FrontendError::Parser));
+    let tree = SyntaxTree::new(tree_source, lexed.tokens, syntax_events);
+    if tree.build_error {
+        errors.push(FrontendError::Parser(ParserError::new(
+            crate::diagnostic::DiagnosticCode::InternalCompiler,
+            "Could not construct the syntax tree",
+            Span::new(0, 0),
+        )));
+    }
     ParseOutput {
-        tree: SyntaxTree::new(tree_source, lexed.tokens, syntax_events),
+        tree,
         errors,
         recovery_spans,
     }
@@ -715,11 +724,23 @@ impl SyntaxTree {
             .map(|token| SyntaxToken { token })
             .collect();
         let root_range = ByteRange::new(0, text.len());
-        let root = build_tree(root_range, &tokens, events.into());
+        let (root, build_error) = match build_tree(root_range, &tokens, events.into()) {
+            Some(root) => (root, false),
+            None => (
+                SyntaxNode {
+                    kind: SyntaxKind::Error,
+                    range: root_range,
+                    data: None,
+                    children: (0..tokens.len()).map(SyntaxElement::Token).collect(),
+                },
+                true,
+            ),
+        };
         Self {
             source,
             tokens,
             root,
+            build_error,
         }
     }
 
@@ -1171,18 +1192,6 @@ impl SyntaxTree {
             | AstLoweringData::MatchExpression { ast_span, .. } => {
                 self.span_for_range(*ast_span)?
             }
-            AstLoweringData::Unary {
-                operator,
-                operand,
-                postfix,
-            } => {
-                let range = if *postfix {
-                    ByteRange::new(operand.start, operator.end)
-                } else {
-                    ByteRange::new(operator.start, operand.end)
-                };
-                self.span_for_range(range)?
-            }
             AstLoweringData::Binary { left, right, .. } => {
                 self.span_for_range(ByteRange::new(left.start, right.end))?
             }
@@ -1217,7 +1226,6 @@ impl SyntaxTree {
                 };
                 Ok(ExpressionNode { kind, span })
             }
-            AstLoweringData::Unary { .. } => self.lower_expression_chain(node),
             AstLoweringData::Binary {
                 operator,
                 left,
@@ -1352,36 +1360,6 @@ impl SyntaxTree {
                         .map(|range| self.lower_expression_at(*range))
                         .collect::<Result<_, _>>()?,
                 ),
-                span,
-            }),
-            AstLoweringData::Call { callee, arguments } => Ok(ExpressionNode {
-                kind: ExpressionKind::Call {
-                    func: Box::new(self.lower_expression_at(*callee)?),
-                    args: arguments
-                        .iter()
-                        .map(|range| self.lower_expression_at(*range))
-                        .collect::<Result<_, _>>()?,
-                },
-                span,
-            }),
-            AstLoweringData::FieldAccess { base, field } => {
-                let field_token = self.token_for_range(*field)?;
-                let TokenType::Id(field_name) = field_token.kind() else {
-                    return Err(SyntaxLowerError::MissingToken(*field));
-                };
-                Ok(ExpressionNode {
-                    kind: ExpressionKind::FieldAccess {
-                        expr: Box::new(self.lower_expression_at(*base)?),
-                        field: field_name.clone(),
-                    },
-                    span,
-                })
-            }
-            AstLoweringData::Index { base, index } => Ok(ExpressionNode {
-                kind: ExpressionKind::ListAccess {
-                    expr: Box::new(self.lower_expression_at(*base)?),
-                    index: Box::new(self.lower_expression_at(*index)?),
-                },
                 span,
             }),
             AstLoweringData::Generic { target, arguments } => {
@@ -2512,7 +2490,7 @@ fn build_tree(
     root_range: ByteRange,
     tokens: &[SyntaxToken],
     mut events: Vec<SyntaxNodeEvent>,
-) -> SyntaxNode {
+) -> Option<SyntaxNode> {
     let mut markers = Vec::with_capacity(events.len() * 2 + tokens.len());
     collect_event_markers(root_range, &events, &mut markers);
     collect_token_markers(root_range, tokens, &mut markers);
@@ -2664,21 +2642,19 @@ fn pop_tree_node(
     }
 }
 
-fn finish_tree_node(nodes: &mut [PendingNode]) -> SyntaxNode {
+fn finish_tree_node(nodes: &mut [PendingNode]) -> Option<SyntaxNode> {
     let mut finished: Vec<Option<SyntaxNode>> = (0..nodes.len()).map(|_| None).collect();
     for index in (0..nodes.len()).rev() {
         let node = &mut nodes[index];
-        let children = std::mem::take(&mut node.children)
-            .into_iter()
-            .map(|child| match child {
-                PendingElement::Node(child_index) => SyntaxElement::Node(Box::new(
-                    finished[child_index]
-                        .take()
-                        .expect("child node already built"),
-                )),
+        let mut children = Vec::with_capacity(node.children.len());
+        for child in std::mem::take(&mut node.children) {
+            children.push(match child {
+                PendingElement::Node(child_index) => {
+                    SyntaxElement::Node(Box::new(finished.get_mut(child_index)?.take()?))
+                }
                 PendingElement::Token(token_index) => SyntaxElement::Token(token_index),
-            })
-            .collect();
+            });
+        }
         finished[index] = Some(SyntaxNode {
             kind: node.kind,
             range: node.range,
@@ -2686,13 +2662,25 @@ fn finish_tree_node(nodes: &mut [PendingNode]) -> SyntaxNode {
             children,
         });
     }
-    finished[0].take().expect("root node already built")
+    finished.get_mut(0)?.take()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lexer::Span;
+
+    #[test]
+    fn incomplete_pending_tree_returns_an_error() {
+        let mut nodes = vec![PendingNode {
+            kind: SyntaxKind::Root,
+            range: ByteRange::new(0, 1),
+            event_index: None,
+            data: None,
+            children: vec![PendingElement::Node(1)],
+        }];
+        assert!(finish_tree_node(&mut nodes).is_none());
+    }
 
     #[test]
     fn syntax_tree_keeps_raw_token_text_and_nested_context() {

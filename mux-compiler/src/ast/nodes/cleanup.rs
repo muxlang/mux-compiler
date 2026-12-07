@@ -119,7 +119,13 @@ impl WorkList {
                 op_span: _,
                 mut expr,
                 postfix: _,
-            } => self.expressions(expr.inner.take().map(|node| *node)),
+            } => self.expression(std::mem::replace(
+                expr.inner.as_mut(),
+                ExpressionNode {
+                    kind: ExpressionKind::None,
+                    span: Default::default(),
+                },
+            )),
             ExpressionKind::Call { func, args } => {
                 self.expression(*func);
                 self.expressions(args);

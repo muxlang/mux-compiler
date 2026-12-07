@@ -270,7 +270,7 @@ impl ExpressionNode {
 /// Owns a unary operand that the AST cleanup can take before dropping its node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnaryOperand {
-    inner: Option<Box<ExpressionNode>>,
+    inner: Box<ExpressionNode>,
     #[cfg(test)]
     drop_counter: Option<std::rc::Rc<std::cell::Cell<usize>>>,
 }
@@ -279,7 +279,7 @@ impl UnaryOperand {
     #[must_use]
     pub fn new(expr: ExpressionNode) -> Self {
         Self {
-            inner: Some(Box::new(expr)),
+            inner: Box::new(expr),
             #[cfg(test)]
             drop_counter: None,
         }
@@ -290,7 +290,7 @@ impl std::ops::Deref for UnaryOperand {
     type Target = ExpressionNode;
 
     fn deref(&self) -> &Self::Target {
-        self.inner.as_deref().expect("live unary operand")
+        &self.inner
     }
 }
 

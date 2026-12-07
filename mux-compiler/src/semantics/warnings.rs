@@ -351,7 +351,7 @@ fn collect_binding_expression(expression: &ExpressionNode, analysis: &mut Bindin
             collect_binding_expression(right, analysis);
         }
         ExpressionKind::FieldAccess { expr, .. } => collect_binding_expression(expr, analysis),
-        ExpressionKind::Unary { .. } => unreachable!("unary chain was traversed above"),
+        ExpressionKind::Unary { expr, .. } => collect_binding_expression(expr, analysis),
         ExpressionKind::Call { func, args } => collect_binding_call(func, args, analysis),
         ExpressionKind::ListAccess { expr, index } => {
             collect_binding_expression(expr, analysis);
