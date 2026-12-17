@@ -7,13 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-16
+
+### Added
+
+- Parse MuxDoc comments on declarations, members, variants, and constants.
+  Validate sections and `see` references with W0500-W0503 diagnostics, show
+  documentation in LSP help, and generate Markdown API pages with `mux doc`.
+  (#485)
+
 ### Changed
 
-- Refresh the compiler's Cargo dependencies and GitHub Actions pins. Record the
-  exact mux-runtime source commit in `Cargo.lock` so local builds and CI use the
-  same runtime dependency graph.
-- Bundle macOS dynamic libraries with an rpath check that works under
-  ShellCheck and preserves the existing package layout.
+- Carry the runtime's Jiff date/time implementation and AWS LC TLS provider.
+  Date and timestamp parsing now use checked ranges and explicit UTC offsets;
+  see the runtime changelog for accepted formats. (#488, mux-runtime #165)
+- Refresh compiler dependencies and GitHub Actions pins, including security
+  advisory fixes. Pin the exact runtime source commit in `Cargo.lock` so local
+  builds and CI use the same dependency graph. (#480, #482, #488)
+- Preserve the macOS package layout while checking bundled dynamic-library
+  rpaths in a ShellCheck-compatible script. (#488)
+
+### Fixed
+
+- Process deeply nested unary expressions and covered frontend walks with
+  explicit work lists so saved LSP fuzz inputs no longer overflow the stack.
+  Preserve diagnostic order and editor references. (#487)
+- Use an APT-compatible LLVM keyring filename in CI. (#479)
 
 ## [0.15.0] - 2026-10-22
 
