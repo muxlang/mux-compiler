@@ -46,10 +46,7 @@ impl SemanticAnalyzer {
                 }
                 Ok(())
             }
-            ExpressionKind::Unary { postfix: false, .. } => self.analyze_prefix_chain(expr),
-            ExpressionKind::Unary {
-                expr, op, op_span, ..
-            } => self.analyze_unary_expr(expr, op, *op_span),
+            ExpressionKind::Unary { .. } => self.analyze_unary_chain(expr),
             ExpressionKind::Call { func, args } => self.analyze_call_expr(expr, func, args),
             ExpressionKind::FieldAccess { expr: base, .. } => {
                 self.analyze_field_access_base(base)?;
@@ -280,24 +277,11 @@ impl SemanticAnalyzer {
             .map(|(ns, _)| ns.clone())
     }
 
-    fn analyze_unary_expr(
-        &mut self,
-        expr: &ExpressionNode,
-        op: &UnaryOp,
-        op_span: Span,
-    ) -> Result<(), SemanticError> {
-        self.analyze_expression(expr)?;
-        self.validate_unary_expr(expr, op, op_span)
-    }
-
-    fn analyze_prefix_chain(&mut self, expression: &ExpressionNode) -> Result<(), SemanticError> {
+    fn analyze_unary_chain(&mut self, expression: &ExpressionNode) -> Result<(), SemanticError> {
         let mut operators = Vec::new();
         let mut current = expression;
         while let ExpressionKind::Unary {
-            expr,
-            op,
-            op_span,
-            postfix: false,
+            expr, op, op_span, ..
         } = &current.kind
         {
             operators.push((expr.as_ref(), op, *op_span));
@@ -312,11 +296,16 @@ impl SemanticAnalyzer {
         ) && operators.iter().all(|(_, op, _)| {
             matches!(
                 op,
-                UnaryOp::Not | UnaryOp::Neg | UnaryOp::Use | UnaryOp::Deref
+                UnaryOp::Not
+                    | UnaryOp::Neg
+                    | UnaryOp::Use
+                    | UnaryOp::Deref
+                    | UnaryOp::Incr
+                    | UnaryOp::Decr
             )
         });
         if can_reuse_type {
-            return self.validate_simple_prefix_chain(current, operators);
+            return self.validate_simple_unary_chain(current, operators);
         }
         for (operand, op, op_span) in operators.into_iter().rev() {
             self.validate_unary_expr(operand, op, op_span)?;
@@ -324,7 +313,7 @@ impl SemanticAnalyzer {
         Ok(())
     }
 
-    fn validate_simple_prefix_chain(
+    fn validate_simple_unary_chain(
         &mut self,
         innermost: &ExpressionNode,
         operators: Vec<(&ExpressionNode, &UnaryOp, Span)>,

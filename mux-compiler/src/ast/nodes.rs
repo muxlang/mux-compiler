@@ -268,11 +268,17 @@ impl ExpressionNode {
 }
 
 /// Owns a unary operand that the AST cleanup can take before dropping its node.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct UnaryOperand {
     inner: Box<ExpressionNode>,
     #[cfg(test)]
     drop_counter: Option<std::rc::Rc<std::cell::Cell<usize>>>,
+}
+
+impl std::fmt::Debug for UnaryOperand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(formatter)
+    }
 }
 
 impl UnaryOperand {
@@ -388,6 +394,14 @@ mod tests {
         };
         drop(mixed);
         assert_eq!(drops.get(), 72);
+    }
+
+    #[test]
+    fn unary_operand_debug_preserves_expression_representation() {
+        let expression = ExpressionNode::from("value");
+        let operand = UnaryOperand::new(expression.clone());
+        assert_eq!(format!("{operand:?}"), format!("{expression:?}"));
+        assert_eq!(format!("{operand:#?}"), format!("{expression:#?}"));
     }
 
     #[test]

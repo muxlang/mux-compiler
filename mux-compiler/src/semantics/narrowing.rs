@@ -13,6 +13,14 @@ use crate::ast::{
 use crate::diagnostic::DiagnosticCode;
 use crate::lexer::Span;
 
+enum WriteWork<'a> {
+    Expression(&'a ExpressionNode),
+    Invalidate(&'a ExpressionNode),
+    Escape(&'a ExpressionNode),
+    InvalidateEscaped,
+    Block(&'a [StatementNode]),
+}
+
 type Binding = (String, Span);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,71 +472,157 @@ impl SemanticAnalyzer {
     }
 
     pub(super) fn invalidate_expression_writes(&mut self, expression: &ExpressionNode) {
+        let mut pending = vec![WriteWork::Expression(expression)];
+        while let Some(work) = pending.pop() {
+            match work {
+                WriteWork::Expression(expression) => {
+                    Self::queue_expression_writes(expression, &mut pending)
+                }
+                WriteWork::Invalidate(target) => self.invalidate_flow_target(target),
+                WriteWork::Escape(target) => self.escape_flow_target(target),
+                WriteWork::InvalidateEscaped => self.invalidate_escaped_flow(),
+                WriteWork::Block(statements) => self.invalidate_loop_writes(statements),
+            }
+        }
+    }
+
+    fn queue_expression_writes<'a>(
+        expression: &'a ExpressionNode,
+        pending: &mut Vec<WriteWork<'a>>,
+    ) {
         match &expression.kind {
             ExpressionKind::Binary {
                 left, op, right, ..
             } => {
-                self.invalidate_expression_writes(left);
-                self.invalidate_expression_writes(right);
                 if op.is_assignment() {
-                    self.invalidate_flow_target(left);
+                    pending.push(WriteWork::Invalidate(left));
                 }
+                pending.push(WriteWork::Expression(right));
+                pending.push(WriteWork::Expression(left));
             }
             ExpressionKind::Unary { expr, op, .. } => {
-                self.invalidate_expression_writes(expr);
                 match op {
-                    UnaryOp::Ref => self.escape_flow_target(expr),
-                    UnaryOp::Incr | UnaryOp::Decr => self.invalidate_flow_target(expr),
+                    UnaryOp::Ref => pending.push(WriteWork::Escape(expr)),
+                    UnaryOp::Incr | UnaryOp::Decr => pending.push(WriteWork::Invalidate(expr)),
                     _ => {}
                 }
+                pending.push(WriteWork::Expression(expr));
             }
             ExpressionKind::Call { func, args } => {
-                self.invalidate_expression_writes(func);
-                for argument in args {
-                    self.invalidate_expression_writes(argument);
-                }
-                self.invalidate_escaped_flow();
+                pending.push(WriteWork::InvalidateEscaped);
+                pending.extend(args.iter().rev().map(WriteWork::Expression));
+                pending.push(WriteWork::Expression(func));
             }
-            ExpressionKind::FieldAccess { expr, .. } => self.invalidate_expression_writes(expr),
+            ExpressionKind::FieldAccess { expr, .. } => pending.push(WriteWork::Expression(expr)),
             ExpressionKind::ListAccess { expr, index } => {
-                self.invalidate_expression_writes(expr);
-                self.invalidate_expression_writes(index);
+                pending.push(WriteWork::Expression(index));
+                pending.push(WriteWork::Expression(expr));
             }
             ExpressionKind::Slice { expr, start, end } => {
-                self.invalidate_expression_writes(expr);
-                for value in [start, end].into_iter().flatten() {
-                    self.invalidate_expression_writes(value);
-                }
+                pending.extend(
+                    end.iter()
+                        .chain(start)
+                        .map(|value| WriteWork::Expression(value)),
+                );
+                pending.push(WriteWork::Expression(expr));
             }
             ExpressionKind::ListLiteral(elements)
             | ExpressionKind::SetLiteral(elements)
             | ExpressionKind::TupleLiteral(elements) => {
-                for value in elements {
-                    self.invalidate_expression_writes(value);
-                }
+                pending.extend(elements.iter().rev().map(WriteWork::Expression));
             }
             ExpressionKind::MapLiteral { entries, .. } => {
-                for (key, value) in entries {
-                    self.invalidate_expression_writes(key);
-                    self.invalidate_expression_writes(value);
-                }
+                pending.extend(entries.iter().rev().flat_map(|(key, value)| {
+                    [WriteWork::Expression(value), WriteWork::Expression(key)]
+                }));
             }
             ExpressionKind::If {
                 cond,
                 then_expr,
                 else_expr,
             } => {
-                self.invalidate_expression_writes(cond);
-                self.invalidate_expression_writes(then_expr);
-                self.invalidate_expression_writes(else_expr);
+                pending.push(WriteWork::Expression(else_expr));
+                pending.push(WriteWork::Expression(then_expr));
+                pending.push(WriteWork::Expression(cond));
             }
             ExpressionKind::Match { expr, arms } => {
-                self.invalidate_expression_writes(expr);
-                for arm in arms {
-                    self.invalidate_loop_writes(&arm.body);
-                }
+                pending.extend(arms.iter().rev().map(|arm| WriteWork::Block(&arm.body)));
+                pending.push(WriteWork::Expression(expr));
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{PrimitiveType, nodes::UnaryOperand};
+    use crate::semantics::SymbolKind;
+
+    fn add_binding(analyzer: &mut SemanticAnalyzer, name: &str) {
+        let symbol = SemanticAnalyzer::make_symbol(
+            SymbolKind::Variable,
+            Span::default(),
+            Some(Type::Primitive(PrimitiveType::Int)),
+        );
+        analyzer
+            .symbol_table
+            .add_symbol(name, symbol)
+            .expect("distinct test binding");
+    }
+
+    fn unary(op: UnaryOp, expression: ExpressionNode) -> ExpressionNode {
+        let postfix = matches!(op, UnaryOp::Incr | UnaryOp::Decr);
+        ExpressionNode {
+            kind: ExpressionKind::Unary {
+                op,
+                op_span: Span::default(),
+                expr: UnaryOperand::new(expression),
+                postfix,
+            },
+            span: Span::default(),
+        }
+    }
+
+    #[test]
+    fn expression_write_walk_preserves_postorder_and_call_escape_invalidation() {
+        let mut analyzer = SemanticAnalyzer::new();
+        add_binding(&mut analyzer, "left");
+        add_binding(&mut analyzer, "right");
+        let expression = unary(
+            UnaryOp::Neg,
+            ExpressionNode {
+                kind: ExpressionKind::Binary {
+                    left: Box::new(ExpressionNode::from("left")),
+                    op: BinaryOp::Assign,
+                    op_span: Span::default(),
+                    right: Box::new(unary(UnaryOp::Incr, ExpressionNode::from("right"))),
+                },
+                span: Span::default(),
+            },
+        );
+        analyzer.invalidate_expression_writes(&expression);
+        let left = ("left".to_owned(), Span::default());
+        let right = ("right".to_owned(), Span::default());
+        assert_eq!(analyzer.flow.revisions.get(&right), Some(&1));
+        assert_eq!(analyzer.flow.revisions.get(&left), Some(&2));
+
+        let call = ExpressionNode {
+            kind: ExpressionKind::Call {
+                func: Box::new(ExpressionNode::from("callback")),
+                args: vec![unary(UnaryOp::Ref, ExpressionNode::from("left"))],
+            },
+            span: Span::default(),
+        };
+        analyzer.invalidate_expression_writes(&call);
+        assert!(analyzer.flow.escaped.contains(&left));
+        assert!(
+            analyzer
+                .flow
+                .revisions
+                .get(&left)
+                .is_some_and(|revision| *revision > 3)
+        );
     }
 }

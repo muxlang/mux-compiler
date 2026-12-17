@@ -360,6 +360,53 @@ mod tests {
     }
 
     #[test]
+    fn unary_updates_preserve_types_references_and_constant_diagnostics() {
+        let source =
+            "func main() returns void {\n    int value = 2\n    value++++++\n    return\n}\n";
+        let analysis = analyze_source(Path::new("/tmp/mux-lsp-analysis/unary-updates.mux"), source);
+        assert!(
+            analysis
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.level != Level::Error),
+            "{:?}",
+            analysis.diagnostics
+        );
+        assert!(
+            analysis
+                .resolved_identifiers
+                .iter()
+                .any(|reference| reference.name == "value")
+        );
+
+        for statement in ["value++", "value--"] {
+            let source = format!(
+                "func main() returns void {{\n    const int value = 2\n    {statement}\n    return\n}}\n"
+            );
+            let analysis = analyze_source(
+                Path::new("/tmp/mux-lsp-analysis/unary-constant.mux"),
+                &source,
+            );
+            let errors = analysis
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.level == Level::Error)
+                .collect::<Vec<_>>();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].code, DiagnosticCode::InvalidOperation);
+            assert!(
+                errors[0].message.contains("Cannot modify constant"),
+                "{errors:?}"
+            );
+            let operator = source.find(statement).unwrap() + "value".len();
+            assert_eq!(
+                errors[0].labels[0].span.byte_range,
+                Some(crate::lexer::ByteRange::new(operator, operator + 2))
+            );
+        }
+    }
+
+    #[test]
     fn prefix_type_reuse_preserves_references_and_diagnostics() {
         let source = "func main() returns void {\n    int value = 2\n    int result = - - value\n    return\n}\n";
         crate::semantics::IDENTIFIER_TYPE_LOOKUPS.with(|count| count.set(0));

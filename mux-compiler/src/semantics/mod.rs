@@ -1601,10 +1601,7 @@ impl SemanticAnalyzer {
                 op_span,
                 ..
             } => self.resolve_binary_expression_type(left, right, op, op_span, expr.span),
-            ExpressionKind::Unary { postfix: false, .. } => self.prefix_expression_type(expr),
-            ExpressionKind::Unary {
-                expr, op, op_span, ..
-            } => self.resolve_unary_expression_type(expr, op, op_span),
+            ExpressionKind::Unary { .. } => self.unary_expression_type(expr),
             ExpressionKind::Call { func, args } => {
                 self.resolve_call_expression_type(func, args, expr.span)
             }
@@ -2145,7 +2142,7 @@ impl SemanticAnalyzer {
         Ok(())
     }
 
-    fn prefix_expression_type(
+    fn unary_expression_type(
         &mut self,
         expression: &ExpressionNode,
     ) -> Result<Type, SemanticError> {
@@ -2153,10 +2150,7 @@ impl SemanticAnalyzer {
         let mut current = expression;
         let mut known_type = None;
         while let ExpressionKind::Unary {
-            expr,
-            op,
-            op_span,
-            postfix: false,
+            expr, op, op_span, ..
         } = &current.kind
         {
             if *op == UnaryOp::Not {
@@ -2177,22 +2171,6 @@ impl SemanticAnalyzer {
             operand_type = Self::unary_type_from_operand(operand_type, op, op_span)?;
         }
         Ok(operand_type)
-    }
-
-    fn resolve_unary_expression_type(
-        &mut self,
-        expr: &ExpressionNode,
-        op: &UnaryOp,
-        op_span: &Span,
-    ) -> Result<Type, SemanticError> {
-        if *op == UnaryOp::Not {
-            return Ok(Type::Primitive(crate::ast::PrimitiveType::Bool));
-        }
-        if matches!(op, UnaryOp::Incr | UnaryOp::Decr) {
-            self.check_not_modifying_constant(expr, op_span)?;
-        }
-        let operand_type = self.get_expression_type(expr)?;
-        Self::unary_type_from_operand(operand_type, op, op_span)
     }
 
     fn unary_type_from_operand(

@@ -251,19 +251,19 @@ impl SemanticAnalyzer {
 
     fn find_free_variables_in_expression(
         &self,
-        expr: &ExpressionNode,
+        mut expr: &ExpressionNode,
         local_vars: &std::collections::HashSet<String>,
         free_vars: &mut std::collections::BTreeMap<String, Type>,
     ) -> Result<(), SemanticError> {
+        while let ExpressionKind::Unary { expr: inner, .. } = &expr.kind {
+            expr = inner;
+        }
         match &expr.kind {
             ExpressionKind::Identifier(name) => {
                 self.handle_identifier_expression(name, local_vars, free_vars)?;
             }
             ExpressionKind::Binary { left, right, .. } => {
                 self.handle_binary_expression(left, right, local_vars, free_vars)?;
-            }
-            ExpressionKind::Unary { expr: inner, .. } => {
-                self.handle_unary_expression(inner, local_vars, free_vars)?;
             }
             ExpressionKind::Call { func, args } => {
                 self.handle_call_expression(func, args, local_vars, free_vars)?;
@@ -329,16 +329,6 @@ impl SemanticAnalyzer {
     ) -> Result<(), SemanticError> {
         self.find_free_variables_in_expression(left, local_vars, free_vars)?;
         self.find_free_variables_in_expression(right, local_vars, free_vars)?;
-        Ok(())
-    }
-
-    fn handle_unary_expression(
-        &self,
-        inner: &ExpressionNode,
-        local_vars: &std::collections::HashSet<String>,
-        free_vars: &mut std::collections::BTreeMap<String, Type>,
-    ) -> Result<(), SemanticError> {
-        self.find_free_variables_in_expression(inner, local_vars, free_vars)?;
         Ok(())
     }
 
