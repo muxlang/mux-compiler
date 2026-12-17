@@ -34,7 +34,7 @@ if [ "$HAS_RUST" = true ]; then
 
   echo ""
   echo "Running Clippy (warnings denied)..."
-  if ! cargo clippy --workspace --all-targets --all-features -- -D warnings; then
+  if ! ./scripts/dev-cargo.sh clippy --workspace --all-targets --all-features -- -D warnings; then
     echo ""
     echo "Clippy check failed. Fix warnings before committing."
     FAILED=1

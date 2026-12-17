@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Refresh the compiler's Cargo dependencies and GitHub Actions pins. Record the
+  exact mux-runtime source commit in `Cargo.lock` so local builds and CI use the
+  same runtime dependency graph.
+- Bundle macOS dynamic libraries with an rpath check that works under
+  ShellCheck and preserves the existing package layout.
+
 ## [0.15.0] - 2026-10-22
 
 ### Added
