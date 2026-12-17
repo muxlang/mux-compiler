@@ -11,6 +11,12 @@ use crate::diagnostic::Files;
 use crate::lexer::Span;
 use std::collections::HashMap;
 
+enum ArityWork<'a> {
+    Expression(&'a ExpressionNode),
+    Type(&'a TypeNode),
+    Statements(&'a [StatementNode]),
+}
+
 impl SemanticAnalyzer {
     // first pass, collect hoistable declarations like functions and classes.
     //
@@ -1240,10 +1246,28 @@ impl SemanticAnalyzer {
     }
 
     fn arity_check_expr(&mut self, expr: &ExpressionNode, params: &[(String, Vec<TraitBound>)]) {
+        let mut pending = vec![ArityWork::Expression(expr)];
+        while let Some(work) = pending.pop() {
+            match work {
+                ArityWork::Expression(expr) => {
+                    self.queue_arity_expression(expr, params, &mut pending)
+                }
+                ArityWork::Type(type_) => self.arity_check_type(type_, params),
+                ArityWork::Statements(statements) => {
+                    self.arity_check_statements(statements, params)
+                }
+            }
+        }
+    }
+
+    fn queue_arity_expression<'a>(
+        &mut self,
+        expr: &'a ExpressionNode,
+        params: &[(String, Vec<TraitBound>)],
+        pending: &mut Vec<ArityWork<'a>>,
+    ) {
         match &expr.kind {
             ExpressionKind::GenericType(name, args) => {
-                // A generic type instantiation in value position (e.g.
-                // `Box<int>.new()`); validate it as the named type it denotes.
                 let type_node = TypeNode {
                     kind: TypeKind::Named(name.clone(), args.clone()),
                     span: expr.span,
@@ -1256,12 +1280,11 @@ impl SemanticAnalyzer {
                 value_type,
                 entries,
             } => {
-                self.arity_check_type(key_type, params);
-                self.arity_check_type(value_type, params);
-                for (key, value) in entries {
-                    self.arity_check_expr(key, params);
-                    self.arity_check_expr(value, params);
-                }
+                pending.extend(entries.iter().rev().flat_map(|(key, value)| {
+                    [ArityWork::Expression(value), ArityWork::Expression(key)]
+                }));
+                pending.push(ArityWork::Type(value_type));
+                pending.push(ArityWork::Type(key_type));
             }
             ExpressionKind::Lambda {
                 params: lambda_params,
@@ -1269,65 +1292,78 @@ impl SemanticAnalyzer {
                 body,
                 where_clause,
             } => {
-                for param in lambda_params {
-                    self.arity_check_type(&param.type_, params);
-                    if let Some(default) = &param.default_value {
-                        self.arity_check_expr(default, params);
-                    }
-                }
-                self.arity_check_type(return_type, params);
-                self.arity_check_where(where_clause.as_ref(), params);
-                self.arity_check_statements(body, params);
+                Self::queue_arity_lambda(
+                    lambda_params,
+                    return_type,
+                    body,
+                    where_clause.as_ref(),
+                    pending,
+                );
             }
             ExpressionKind::Binary { left, right, .. } => {
-                self.arity_check_expr(left, params);
-                self.arity_check_expr(right, params);
+                pending.push(ArityWork::Expression(right));
+                pending.push(ArityWork::Expression(left));
             }
-            ExpressionKind::Unary { expr, .. } | ExpressionKind::FieldAccess { expr, .. } => {
-                self.arity_check_expr(expr, params)
-            }
+            ExpressionKind::Unary { expr, .. } => pending.push(ArityWork::Expression(expr)),
+            ExpressionKind::FieldAccess { expr, .. } => pending.push(ArityWork::Expression(expr)),
             ExpressionKind::Call { func, args } => {
-                self.arity_check_expr(func, params);
-                for arg in args {
-                    self.arity_check_expr(arg, params);
-                }
+                pending.extend(args.iter().rev().map(ArityWork::Expression));
+                pending.push(ArityWork::Expression(func));
             }
             ExpressionKind::ListAccess { expr, index } => {
-                self.arity_check_expr(expr, params);
-                self.arity_check_expr(index, params);
+                pending.push(ArityWork::Expression(index));
+                pending.push(ArityWork::Expression(expr));
             }
             ExpressionKind::Slice { expr, start, end } => {
-                self.arity_check_expr(expr, params);
-                for bound in [start, end].iter().copied().flatten() {
-                    self.arity_check_expr(bound, params);
-                }
+                pending.extend(
+                    end.iter()
+                        .chain(start)
+                        .map(|value| ArityWork::Expression(value)),
+                );
+                pending.push(ArityWork::Expression(expr));
             }
             ExpressionKind::ListLiteral(items)
             | ExpressionKind::SetLiteral(items)
             | ExpressionKind::TupleLiteral(items) => {
-                for item in items {
-                    self.arity_check_expr(item, params);
-                }
+                pending.extend(items.iter().rev().map(ArityWork::Expression));
             }
             ExpressionKind::If {
                 cond,
                 then_expr,
                 else_expr,
             } => {
-                self.arity_check_expr(cond, params);
-                self.arity_check_expr(then_expr, params);
-                self.arity_check_expr(else_expr, params);
+                pending.push(ArityWork::Expression(else_expr));
+                pending.push(ArityWork::Expression(then_expr));
+                pending.push(ArityWork::Expression(cond));
             }
             ExpressionKind::Match { expr, arms } => {
-                self.arity_check_expr(expr, params);
-                for arm in arms {
-                    if let Some(guard) = &arm.guard {
-                        self.arity_check_expr(guard, params);
-                    }
-                    self.arity_check_statements(&arm.body, params);
-                }
+                pending.extend(arms.iter().rev().flat_map(|arm| {
+                    std::iter::once(ArityWork::Statements(&arm.body))
+                        .chain(arm.guard.iter().map(ArityWork::Expression))
+                }));
+                pending.push(ArityWork::Expression(expr));
             }
             ExpressionKind::Literal(_) | ExpressionKind::None | ExpressionKind::Identifier(_) => {}
+        }
+    }
+
+    fn queue_arity_lambda<'a>(
+        lambda_params: &'a [crate::ast::Param],
+        return_type: &'a TypeNode,
+        body: &'a [StatementNode],
+        where_clause: Option<&'a WhereClause>,
+        pending: &mut Vec<ArityWork<'a>>,
+    ) {
+        pending.push(ArityWork::Statements(body));
+        if let Some(clause) = where_clause {
+            pending.extend(clause.predicates.iter().rev().map(ArityWork::Expression));
+        }
+        pending.push(ArityWork::Type(return_type));
+        for param in lambda_params.iter().rev() {
+            if let Some(default) = &param.default_value {
+                pending.push(ArityWork::Expression(default));
+            }
+            pending.push(ArityWork::Type(&param.type_));
         }
     }
 
@@ -1597,5 +1633,73 @@ impl SemanticAnalyzer {
         self.clear_class_type_params();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Param, nodes::UnaryOperand};
+
+    fn invalid_generic(name: &str, position: usize) -> ExpressionNode {
+        ExpressionNode {
+            kind: ExpressionKind::GenericType(name.to_owned(), Vec::new()),
+            span: Span::new(position, position + 1),
+        }
+    }
+
+    fn wrapped(expr: ExpressionNode) -> ExpressionNode {
+        ExpressionNode {
+            kind: ExpressionKind::Unary {
+                op: crate::ast::UnaryOp::Not,
+                op_span: Span::default(),
+                expr: UnaryOperand::new(expr),
+                postfix: false,
+            },
+            span: Span::default(),
+        }
+    }
+
+    #[test]
+    fn expression_arity_walk_preserves_lambda_and_collection_diagnostic_order() {
+        let invalid_type = |name: &str, position| TypeNode {
+            kind: TypeKind::Named(name.to_owned(), Vec::new()),
+            span: Span::new(position, position + 1),
+            name_span: None,
+        };
+        let lambda = ExpressionNode {
+            kind: ExpressionKind::Lambda {
+                params: vec![Param {
+                    name: "value".to_owned(),
+                    name_span: Span::default(),
+                    type_: invalid_type("optional", 1),
+                    default_value: Some(wrapped(invalid_generic("list", 2))),
+                }],
+                return_type: invalid_type("set", 3),
+                where_clause: Some(WhereClause {
+                    predicates: vec![wrapped(invalid_generic("map", 4))],
+                    span: Span::default(),
+                }),
+                body: vec![StatementNode {
+                    kind: StatementKind::Expression(wrapped(invalid_generic("result", 5))),
+                    span: Span::default(),
+                }],
+            },
+            span: Span::default(),
+        };
+        let expression = ExpressionNode {
+            kind: ExpressionKind::TupleLiteral(vec![
+                wrapped(lambda),
+                wrapped(invalid_generic("tuple", 6)),
+            ]),
+            span: Span::default(),
+        };
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.arity_check_expr(&expression, &[]);
+        assert_eq!(analyzer.errors.len(), 6, "{:?}", analyzer.errors);
+        for (error, position) in analyzer.errors.iter().zip(1..=6) {
+            assert_eq!(error.code, DiagnosticCode::InvalidTypeArguments);
+            assert_eq!(*error.span, Span::new(position, position + 1));
+        }
     }
 }

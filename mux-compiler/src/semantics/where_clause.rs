@@ -312,73 +312,119 @@ fn collect_identifiers(
     found: &mut HashSet<String>,
     contains_lambda: &mut bool,
 ) {
-    match &expr.kind {
-        ExpressionKind::Identifier(name) => {
-            if fields.contains(name) {
-                found.insert(name.clone());
-            }
-        }
-        ExpressionKind::Binary { left, right, .. } => {
-            collect_identifiers(left, fields, found, contains_lambda);
-            collect_identifiers(right, fields, found, contains_lambda);
-        }
-        ExpressionKind::Unary { expr, .. } | ExpressionKind::FieldAccess { expr, .. } => {
-            collect_identifiers(expr, fields, found, contains_lambda);
-        }
-        ExpressionKind::Call { func, args } => {
-            collect_identifiers(func, fields, found, contains_lambda);
-            for arg in args {
-                collect_identifiers(arg, fields, found, contains_lambda);
-            }
-        }
-        ExpressionKind::ListAccess { expr, index } => {
-            collect_identifiers(expr, fields, found, contains_lambda);
-            collect_identifiers(index, fields, found, contains_lambda);
-        }
-        ExpressionKind::Slice { expr, start, end } => {
-            collect_identifiers(expr, fields, found, contains_lambda);
-            for bound in [start, end].iter().copied().flatten() {
-                collect_identifiers(bound, fields, found, contains_lambda);
-            }
-        }
-        ExpressionKind::ListLiteral(elements)
-        | ExpressionKind::SetLiteral(elements)
-        | ExpressionKind::TupleLiteral(elements) => {
-            for element in elements {
-                collect_identifiers(element, fields, found, contains_lambda);
-            }
-        }
-        ExpressionKind::MapLiteral { entries, .. } => {
-            for (key, value) in entries {
-                collect_identifiers(key, fields, found, contains_lambda);
-                collect_identifiers(value, fields, found, contains_lambda);
-            }
-        }
-        ExpressionKind::If {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            collect_identifiers(cond, fields, found, contains_lambda);
-            collect_identifiers(then_expr, fields, found, contains_lambda);
-            collect_identifiers(else_expr, fields, found, contains_lambda);
-        }
-        ExpressionKind::Match { expr, arms } => {
-            collect_identifiers(expr, fields, found, contains_lambda);
-            for arm in arms {
-                if let Some(guard) = &arm.guard {
-                    collect_identifiers(guard, fields, found, contains_lambda);
-                }
-                for statement in &arm.body {
-                    if let StatementKind::Expression(value) = &statement.kind {
-                        collect_identifiers(value, fields, found, contains_lambda);
-                    }
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match &expr.kind {
+            ExpressionKind::Identifier(name) => {
+                if fields.contains(name) {
+                    found.insert(name.clone());
                 }
             }
+            ExpressionKind::Binary { left, right, .. } => {
+                pending.push(right);
+                pending.push(left);
+            }
+            ExpressionKind::Unary { expr, .. } => pending.push(expr),
+            ExpressionKind::FieldAccess { expr, .. } => pending.push(expr),
+            ExpressionKind::Call { func, args } => {
+                pending.extend(args.iter().rev());
+                pending.push(func);
+            }
+            ExpressionKind::ListAccess { expr, index } => {
+                pending.push(index);
+                pending.push(expr);
+            }
+            ExpressionKind::Slice { expr, start, end } => {
+                pending.extend(end.iter().chain(start).map(Box::as_ref));
+                pending.push(expr);
+            }
+            ExpressionKind::ListLiteral(elements)
+            | ExpressionKind::SetLiteral(elements)
+            | ExpressionKind::TupleLiteral(elements) => {
+                pending.extend(elements.iter().rev());
+            }
+            ExpressionKind::MapLiteral { entries, .. } => {
+                pending.extend(entries.iter().rev().flat_map(|(key, value)| [value, key]));
+            }
+            ExpressionKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                pending.push(else_expr);
+                pending.push(then_expr);
+                pending.push(cond);
+            }
+            ExpressionKind::Match { expr, arms } => {
+                pending.extend(arms.iter().rev().flat_map(|arm| {
+                    arm.body
+                        .iter()
+                        .rev()
+                        .filter_map(|statement| match &statement.kind {
+                            StatementKind::Expression(value) => Some(value),
+                            _ => None,
+                        })
+                        .chain(arm.guard.iter())
+                }));
+                pending.push(expr);
+            }
+            ExpressionKind::Lambda { .. } => *contains_lambda = true,
+            ExpressionKind::Literal(_) | ExpressionKind::None | ExpressionKind::GenericType(..) => {
+            }
         }
-        ExpressionKind::Lambda { .. } => {
-            *contains_lambda = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{BinaryOp, PrimitiveType, UnaryOp, nodes::UnaryOperand};
+    use crate::lexer::Span;
+
+    fn wrapped(expression: ExpressionNode) -> ExpressionNode {
+        ExpressionNode {
+            kind: ExpressionKind::Unary {
+                op: UnaryOp::Not,
+                op_span: Span::default(),
+                expr: UnaryOperand::new(expression),
+                postfix: false,
+            },
+            span: Span::default(),
         }
-        ExpressionKind::Literal(_) | ExpressionKind::None | ExpressionKind::GenericType(..) => {}
+    }
+
+    #[test]
+    fn invariant_field_walk_visits_mixed_operands_and_keeps_lambda_conservative() {
+        let fields = HashSet::from(["left".to_owned(), "right".to_owned(), "other".to_owned()]);
+        let predicate = wrapped(ExpressionNode {
+            kind: ExpressionKind::Binary {
+                left: Box::new(wrapped(ExpressionNode::from("left"))),
+                op: BinaryOp::LogicalAnd,
+                op_span: Span::default(),
+                right: Box::new(wrapped(ExpressionNode::from("right"))),
+            },
+            span: Span::default(),
+        });
+        let found: HashSet<_> = referenced_field_names(&predicate, &fields)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            found,
+            HashSet::from(["left".to_owned(), "right".to_owned()])
+        );
+
+        let lambda = wrapped(ExpressionNode {
+            kind: ExpressionKind::Lambda {
+                params: Vec::new(),
+                return_type: PrimitiveType::Bool.into(),
+                body: Vec::new(),
+                where_clause: None,
+            },
+            span: Span::default(),
+        });
+        let found: HashSet<_> = referenced_field_names(&lambda, &fields)
+            .into_iter()
+            .collect();
+        assert_eq!(found, fields);
     }
 }

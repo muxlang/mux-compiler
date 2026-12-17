@@ -207,14 +207,16 @@ fn read_in_expression_skipping_assignment<'a>(
     read_in_expression(expr, name)
 }
 
-fn read_in_expression<'a>(expr: &'a ExpressionNode, name: &str) -> Option<&'a ExpressionNode> {
+fn read_in_expression<'a>(mut expr: &'a ExpressionNode, name: &str) -> Option<&'a ExpressionNode> {
+    while let ExpressionKind::Unary { expr: inner, .. } = &expr.kind {
+        expr = inner;
+    }
     match &expr.kind {
         ExpressionKind::Identifier(n) if n == name => Some(expr),
         ExpressionKind::Binary { left, right, .. } => {
             read_in_expression(left, name).or_else(|| read_in_expression(right, name))
         }
-        ExpressionKind::Unary { expr: inner, .. }
-        | ExpressionKind::FieldAccess { expr: inner, .. }
+        ExpressionKind::FieldAccess { expr: inner, .. }
         | ExpressionKind::Slice { expr: inner, .. } => read_in_expression(inner, name),
         ExpressionKind::Call { func, args } => read_in_expression(func, name)
             .or_else(|| args.iter().find_map(|a| read_in_expression(a, name))),

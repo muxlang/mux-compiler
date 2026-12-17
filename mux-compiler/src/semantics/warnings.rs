@@ -337,6 +337,10 @@ fn collect_binding_pattern(pattern: &PatternNode, analysis: &mut BindingWarnings
 }
 
 fn collect_binding_expression(expression: &ExpressionNode, analysis: &mut BindingWarnings) {
+    let mut expression = expression;
+    while let ExpressionKind::Unary { expr, .. } = &expression.kind {
+        expression = expr;
+    }
     match &expression.kind {
         ExpressionKind::Identifier(name) => analysis.read(name),
         ExpressionKind::Binary {
@@ -346,9 +350,8 @@ fn collect_binding_expression(expression: &ExpressionNode, analysis: &mut Bindin
             collect_binding_expression(left, analysis);
             collect_binding_expression(right, analysis);
         }
-        ExpressionKind::Unary { expr, .. } | ExpressionKind::FieldAccess { expr, .. } => {
-            collect_binding_expression(expr, analysis)
-        }
+        ExpressionKind::FieldAccess { expr, .. } => collect_binding_expression(expr, analysis),
+        ExpressionKind::Unary { expr, .. } => collect_binding_expression(expr, analysis),
         ExpressionKind::Call { func, args } => collect_binding_call(func, args, analysis),
         ExpressionKind::ListAccess { expr, index } => {
             collect_binding_expression(expr, analysis);
@@ -582,71 +585,85 @@ fn collect_match_statement(
 }
 
 fn collect_expression(expression: &ExpressionNode, warnings: &mut Vec<SemanticError>) {
-    match &expression.kind {
-        ExpressionKind::Binary { left, right, .. } => {
-            warn_redundant_boolean(expression, left, right, warnings);
-            collect_expression(left, warnings);
-            collect_expression(right, warnings);
-        }
-        ExpressionKind::Unary { expr, .. } | ExpressionKind::FieldAccess { expr, .. } => {
-            collect_expression(expr, warnings)
-        }
-        ExpressionKind::Call { func, args } => {
-            collect_expression(func, warnings);
-            for arg in args {
-                collect_expression(arg, warnings);
+    enum Work<'a> {
+        Expression(&'a ExpressionNode),
+        Block(&'a [StatementNode]),
+    }
+
+    let mut pending = vec![Work::Expression(expression)];
+    while let Some(work) = pending.pop() {
+        let expression = match work {
+            Work::Expression(expression) => expression,
+            Work::Block(statements) => {
+                collect_block(statements, warnings);
+                continue;
             }
-        }
-        ExpressionKind::ListAccess { expr, index } => {
-            collect_expression(expr, warnings);
-            collect_expression(index, warnings);
-        }
-        ExpressionKind::Slice { expr, start, end } => {
-            collect_expression(expr, warnings);
-            if let Some(start) = start {
-                collect_expression(start, warnings);
+        };
+        match &expression.kind {
+            ExpressionKind::Unary { expr, .. } => {
+                pending.push(Work::Expression(expr));
             }
-            if let Some(end) = end {
-                collect_expression(end, warnings);
+            ExpressionKind::FieldAccess { expr, .. } => {
+                pending.push(Work::Expression(expr));
             }
-        }
-        ExpressionKind::ListLiteral(elements)
-        | ExpressionKind::SetLiteral(elements)
-        | ExpressionKind::TupleLiteral(elements) => {
-            for element in elements {
-                collect_expression(element, warnings);
+            ExpressionKind::Binary { left, right, .. } => {
+                warn_redundant_boolean(expression, left, right, warnings);
+                pending.push(Work::Expression(right));
+                pending.push(Work::Expression(left));
             }
-        }
-        ExpressionKind::MapLiteral { entries, .. } => {
-            for (key, value) in entries {
-                collect_expression(key, warnings);
-                collect_expression(value, warnings);
+            ExpressionKind::Call { func, args } => {
+                pending.extend(args.iter().rev().map(Work::Expression));
+                pending.push(Work::Expression(func));
             }
-        }
-        ExpressionKind::If {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            warn_constant_condition(cond, warnings);
-            collect_expression(cond, warnings);
-            collect_expression(then_expr, warnings);
-            collect_expression(else_expr, warnings);
-        }
-        ExpressionKind::Match { expr, arms } => {
-            collect_expression(expr, warnings);
-            for arm in arms {
-                if let Some(guard) = &arm.guard {
-                    collect_expression(guard, warnings);
+            ExpressionKind::ListAccess { expr, index } => {
+                pending.push(Work::Expression(index));
+                pending.push(Work::Expression(expr));
+            }
+            ExpressionKind::Slice { expr, start, end } => {
+                if let Some(end) = end {
+                    pending.push(Work::Expression(end));
                 }
-                collect_block(&arm.body, warnings);
+                if let Some(start) = start {
+                    pending.push(Work::Expression(start));
+                }
+                pending.push(Work::Expression(expr));
             }
+            ExpressionKind::ListLiteral(elements)
+            | ExpressionKind::SetLiteral(elements)
+            | ExpressionKind::TupleLiteral(elements) => {
+                pending.extend(elements.iter().rev().map(Work::Expression));
+            }
+            ExpressionKind::MapLiteral { entries, .. } => {
+                for (key, value) in entries.iter().rev() {
+                    pending.push(Work::Expression(value));
+                    pending.push(Work::Expression(key));
+                }
+            }
+            ExpressionKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                warn_constant_condition(cond, warnings);
+                pending.push(Work::Expression(else_expr));
+                pending.push(Work::Expression(then_expr));
+                pending.push(Work::Expression(cond));
+            }
+            ExpressionKind::Match { expr, arms } => {
+                for arm in arms.iter().rev() {
+                    pending.push(Work::Block(&arm.body));
+                    if let Some(guard) = &arm.guard {
+                        pending.push(Work::Expression(guard));
+                    }
+                }
+                pending.push(Work::Expression(expr));
+            }
+            ExpressionKind::Lambda { body, .. } => pending.push(Work::Block(body)),
+            ExpressionKind::Literal(_)
+            | ExpressionKind::None
+            | ExpressionKind::Identifier(_)
+            | ExpressionKind::GenericType(_, _) => {}
         }
-        ExpressionKind::Lambda { body, .. } => collect_block(body, warnings),
-        ExpressionKind::Literal(_)
-        | ExpressionKind::None
-        | ExpressionKind::Identifier(_)
-        | ExpressionKind::GenericType(_, _) => {}
     }
 }
 
@@ -813,5 +830,38 @@ mod tests {
                 .all(|warning| !warning.message.contains("retries")),
             "where-clause parameter references must not be reported unused: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn prefix_wrappers_preserve_warning_order_and_spans() {
+        let source = "func check(bool flag) returns void {\n  auto value = !!(true && true)\n  auto used = !!flag\n  print(used)\n  return\n}\n";
+        let parsed = parse_source(source);
+        let nodes = parsed.lower().expect("valid prefix expressions");
+        let warnings = collect(&nodes, Some(source));
+        let summary = warnings
+            .iter()
+            .map(|warning| {
+                let range = warning.span.byte_range.expect("warning source range");
+                (warning.code, &source[range.start..range.end])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    crate::diagnostic::DiagnosticCode::RedundantConstruct,
+                    "true && true"
+                ),
+                (crate::diagnostic::DiagnosticCode::UnusedBinding, "value"),
+            ]
+        );
+
+        let chain = format!(
+            "func check(bool flag) returns void {{\n  auto used = {}flag\n  print(used)\n  return\n}}\n",
+            "!".repeat(64)
+        );
+        let parsed = parse_source(&chain);
+        let nodes = parsed.lower().expect("valid bounded prefix chain");
+        assert!(collect(&nodes, Some(&chain)).is_empty());
     }
 }

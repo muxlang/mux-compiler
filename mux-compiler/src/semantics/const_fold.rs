@@ -47,32 +47,53 @@ pub fn fold_with_env(
     expr: &ExpressionNode,
     env: &HashMap<String, ConstValue>,
 ) -> Option<ConstValue> {
-    match &expr.kind {
-        ExpressionKind::Literal(lit) => Some(match lit {
-            LiteralNode::Integer(v) => ConstValue::Int(*v),
-            LiteralNode::Float(v) => ConstValue::Float(v.into_inner()),
-            LiteralNode::Boolean(v) => ConstValue::Bool(*v),
-            LiteralNode::String(v) => ConstValue::Str(v.clone()),
-            LiteralNode::Char(v) => ConstValue::Char(*v),
-            LiteralNode::Bytes(_) => return None,
-        }),
-        ExpressionKind::Identifier(name) => env.get(name).cloned(),
-        ExpressionKind::Unary { op, expr, .. } => {
-            let value = fold_with_env(expr, env)?;
-            fold_unary(op, value)
-        }
-        ExpressionKind::Binary {
-            left, op, right, ..
-        } => {
-            // No short-circuit folding: both sides must be known, so skipping
-            // a fold-true predicate in codegen can never drop an evaluation
-            // the runtime would have performed.
-            let l = fold_with_env(left, env)?;
-            let r = fold_with_env(right, env)?;
-            fold_binary(l, op, r)
-        }
-        _ => None,
+    enum Pending<'a> {
+        Expression(&'a ExpressionNode),
+        Unary(&'a UnaryOp),
+        Binary(&'a BinaryOp),
     }
+
+    let mut pending = vec![Pending::Expression(expr)];
+    let mut values = Vec::new();
+    while let Some(next) = pending.pop() {
+        match next {
+            Pending::Expression(expr) => match &expr.kind {
+                ExpressionKind::Literal(lit) => values.push(match lit {
+                    LiteralNode::Integer(v) => ConstValue::Int(*v),
+                    LiteralNode::Float(v) => ConstValue::Float(v.into_inner()),
+                    LiteralNode::Boolean(v) => ConstValue::Bool(*v),
+                    LiteralNode::String(v) => ConstValue::Str(v.clone()),
+                    LiteralNode::Char(v) => ConstValue::Char(*v),
+                    LiteralNode::Bytes(_) => return None,
+                }),
+                ExpressionKind::Identifier(name) => values.push(env.get(name)?.clone()),
+                ExpressionKind::Unary { op, expr, .. } => {
+                    pending.push(Pending::Unary(op));
+                    pending.push(Pending::Expression(expr));
+                }
+                ExpressionKind::Binary {
+                    left, op, right, ..
+                } => {
+                    // Both operands must be known, so folding never removes
+                    // an evaluation the runtime would have performed.
+                    pending.push(Pending::Binary(op));
+                    pending.push(Pending::Expression(right));
+                    pending.push(Pending::Expression(left));
+                }
+                _ => return None,
+            },
+            Pending::Unary(op) => {
+                let operand = values.pop()?;
+                values.push(fold_unary(op, operand)?);
+            }
+            Pending::Binary(op) => {
+                let right = values.pop()?;
+                let left = values.pop()?;
+                values.push(fold_binary(left, op, right)?);
+            }
+        }
+    }
+    values.pop()
 }
 
 fn fold_unary(op: &UnaryOp, value: ConstValue) -> Option<ConstValue> {
@@ -193,7 +214,7 @@ mod tests {
             kind: ExpressionKind::Unary {
                 op,
                 op_span: Span::default(),
-                expr: Box::new(expr),
+                expr: crate::ast::nodes::UnaryOperand::new(expr),
                 postfix: false,
             },
             span: Span::default(),
@@ -206,6 +227,20 @@ mod tests {
         assert_eq!(fold(&e), Some(ConstValue::Int(5)));
         let e = binary(int(1), BinaryOp::Greater, int(2));
         assert_eq!(fold(&e), Some(ConstValue::Bool(false)));
+    }
+
+    #[test]
+    fn folds_mixed_unary_and_binary_expressions_in_operand_order() {
+        let expression = binary(
+            unary(UnaryOp::Neg, binary(int(2), BinaryOp::Subtract, int(5))),
+            BinaryOp::Divide,
+            unary(UnaryOp::Neg, int(3)),
+        );
+        assert_eq!(fold(&expression), Some(ConstValue::Int(-1)));
+        let expression = unary(UnaryOp::Not, binary(int(1), BinaryOp::Greater, int(2)));
+        assert_eq!(fold(&expression), Some(ConstValue::Bool(true)));
+        let expression = binary(ident("missing"), BinaryOp::Add, int(1));
+        assert_eq!(fold(&expression), None);
     }
 
     #[test]

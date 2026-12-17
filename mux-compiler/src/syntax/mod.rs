@@ -475,6 +475,17 @@ pub struct SyntaxNode {
     children: Vec<SyntaxElement>,
 }
 
+impl Drop for SyntaxNode {
+    fn drop(&mut self) {
+        let mut pending = std::mem::take(&mut self.children);
+        while let Some(child) = pending.pop() {
+            if let SyntaxElement::Node(mut node) = child {
+                pending.append(&mut node.children);
+            }
+        }
+    }
+}
+
 impl SyntaxNode {
     #[must_use]
     pub fn kind(&self) -> SyntaxKind {
@@ -511,6 +522,7 @@ pub struct SyntaxTree {
     source: Arc<SourceText>,
     tokens: Vec<SyntaxToken>,
     root: SyntaxNode,
+    build_error: bool,
 }
 
 /// Structured source information for a top-level test declaration.
@@ -621,8 +633,16 @@ pub fn parse_source(input: &str) -> ParseOutput {
     drop(parser);
     let mut errors: Vec<_> = lexed.errors.into_iter().map(FrontendError::Lexer).collect();
     errors.extend(parser_errors.into_iter().map(FrontendError::Parser));
+    let tree = SyntaxTree::new(tree_source, lexed.tokens, syntax_events);
+    if tree.build_error {
+        errors.push(FrontendError::Parser(ParserError::new(
+            crate::diagnostic::DiagnosticCode::InternalCompiler,
+            "Could not construct the syntax tree",
+            Span::new(0, 0),
+        )));
+    }
     ParseOutput {
-        tree: SyntaxTree::new(tree_source, lexed.tokens, syntax_events),
+        tree,
         errors,
         recovery_spans,
     }
@@ -704,11 +724,23 @@ impl SyntaxTree {
             .map(|token| SyntaxToken { token })
             .collect();
         let root_range = ByteRange::new(0, text.len());
-        let root = build_tree(root_range, &tokens, events.into());
+        let (root, build_error) = match build_tree(root_range, &tokens, events.into()) {
+            Some(root) => (root, false),
+            None => (
+                SyntaxNode {
+                    kind: SyntaxKind::Error,
+                    range: root_range,
+                    data: None,
+                    children: (0..tokens.len()).map(SyntaxElement::Token).collect(),
+                },
+                true,
+            ),
+        };
         Self {
             source,
             tokens,
             root,
+            build_error,
         }
     }
 
@@ -828,7 +860,7 @@ impl SyntaxTree {
 
     /// Lower one typed expression context to the compiler AST.
     pub fn lower_expression(&self, node: &SyntaxNode) -> Result<ExpressionNode, SyntaxLowerError> {
-        self.lower_expression_node(node)
+        self.lower_expression_chain(node)
     }
 
     /// Find and lower the typed expression that exactly covers `range`.
@@ -839,7 +871,7 @@ impl SyntaxTree {
         let Some(node) = self.find_expression_node(self.root(), range) else {
             return Err(SyntaxLowerError::MissingContext(range));
         };
-        self.lower_expression_node(node)
+        self.lower_expression_chain(node)
     }
 
     /// Lower one typed type context to the compiler AST.
@@ -957,16 +989,20 @@ impl SyntaxTree {
         range: ByteRange,
         accepts: fn(&AstLoweringData) -> bool,
     ) -> Option<&'a SyntaxNode> {
-        if range.start < node.range.start || range.end > node.range.end {
-            return None;
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if range.start < node.range.start || range.end > node.range.end {
+                continue;
+            }
+            if node.range == range && node.data.as_ref().is_some_and(accepts) {
+                return Some(node);
+            }
+            pending.extend(node.children.iter().rev().filter_map(|child| match child {
+                SyntaxElement::Node(child) => Some(child.as_ref()),
+                SyntaxElement::Token(_) => None,
+            }));
         }
-        if node.range == range && node.data.as_ref().is_some_and(accepts) {
-            return Some(node);
-        }
-        node.children.iter().find_map(|child| match child {
-            SyntaxElement::Node(child) => self.find_typed_node(child, range, accepts),
-            SyntaxElement::Token(_) => None,
-        })
+        None
     }
 
     fn find_expression_node<'a>(
@@ -974,38 +1010,42 @@ impl SyntaxTree {
         node: &'a SyntaxNode,
         range: ByteRange,
     ) -> Option<&'a SyntaxNode> {
-        if range.start < node.range.start || range.end > node.range.end {
-            return None;
-        }
-        if let Some(data) = node.data.as_ref().filter(|data| is_expression_data(data)) {
-            let ast_range = match data {
-                AstLoweringData::Lambda { ast_span, .. }
-                | AstLoweringData::IfExpression { ast_span, .. }
-                | AstLoweringData::MatchExpression { ast_span, .. } => *ast_span,
-                AstLoweringData::Unary {
-                    operator,
-                    operand,
-                    postfix,
-                } => {
-                    if *postfix {
-                        ByteRange::new(operand.start, operator.end)
-                    } else {
-                        ByteRange::new(operator.start, operand.end)
-                    }
-                }
-                AstLoweringData::Binary { left, right, .. } => {
-                    ByteRange::new(left.start, right.end)
-                }
-                _ => node.range,
-            };
-            if ast_range == range {
-                return Some(node);
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if range.start < node.range.start || range.end > node.range.end {
+                continue;
             }
+            if let Some(data) = node.data.as_ref().filter(|data| is_expression_data(data)) {
+                let ast_range = match data {
+                    AstLoweringData::Lambda { ast_span, .. }
+                    | AstLoweringData::IfExpression { ast_span, .. }
+                    | AstLoweringData::MatchExpression { ast_span, .. } => *ast_span,
+                    AstLoweringData::Unary {
+                        operator,
+                        operand,
+                        postfix,
+                    } => {
+                        if *postfix {
+                            ByteRange::new(operand.start, operator.end)
+                        } else {
+                            ByteRange::new(operator.start, operand.end)
+                        }
+                    }
+                    AstLoweringData::Binary { left, right, .. } => {
+                        ByteRange::new(left.start, right.end)
+                    }
+                    _ => node.range,
+                };
+                if ast_range == range {
+                    return Some(node);
+                }
+            }
+            pending.extend(node.children.iter().rev().filter_map(|child| match child {
+                SyntaxElement::Node(child) => Some(child.as_ref()),
+                SyntaxElement::Token(_) => None,
+            }));
         }
-        node.children.iter().find_map(|child| match child {
-            SyntaxElement::Node(child) => self.find_expression_node(child, range),
-            SyntaxElement::Token(_) => None,
-        })
+        None
     }
 
     fn lower_top_level_declaration(&self, node: &SyntaxNode) -> Result<AstNode, SyntaxLowerError> {
@@ -1050,6 +1090,97 @@ impl SyntaxTree {
         Ok(None)
     }
 
+    fn lower_expression_chain(
+        &self,
+        node: &SyntaxNode,
+    ) -> Result<ExpressionNode, SyntaxLowerError> {
+        enum Step {
+            Unary(UnaryOp, Span, bool),
+            Field(String),
+            Index(ByteRange),
+            Call(Vec<ByteRange>),
+        }
+        let mut pending = Vec::new();
+        let mut current = node;
+        loop {
+            let (base, step, span) = match current.data.as_ref() {
+                Some(AstLoweringData::Unary {
+                    operator,
+                    operand,
+                    postfix,
+                }) => {
+                    let op_token = self.token_for_range(*operator)?.token();
+                    let op = UnaryOp::parse(op_token)
+                        .map_err(|_| SyntaxLowerError::MissingToken(*operator))?;
+                    let range = if *postfix {
+                        ByteRange::new(operand.start, operator.end)
+                    } else {
+                        ByteRange::new(operator.start, operand.end)
+                    };
+                    (
+                        *operand,
+                        Step::Unary(op, self.span_for_range(*operator)?, *postfix),
+                        self.span_for_range(range)?,
+                    )
+                }
+                Some(AstLoweringData::FieldAccess { base, field }) => {
+                    let field_token = self.token_for_range(*field)?;
+                    let TokenType::Id(name) = field_token.kind() else {
+                        return Err(SyntaxLowerError::MissingToken(*field));
+                    };
+                    (
+                        *base,
+                        Step::Field(name.clone()),
+                        self.span_for_range(current.range)?,
+                    )
+                }
+                Some(AstLoweringData::Index { base, index }) => (
+                    *base,
+                    Step::Index(*index),
+                    self.span_for_range(current.range)?,
+                ),
+                Some(AstLoweringData::Call { callee, arguments }) => (
+                    *callee,
+                    Step::Call(arguments.clone()),
+                    self.span_for_range(current.range)?,
+                ),
+                _ => break,
+            };
+            pending.push((step, span));
+            current = self
+                .find_expression_node(current, base)
+                .ok_or(SyntaxLowerError::MissingContext(base))?;
+        }
+        let mut expr = self.lower_expression_node(current)?;
+        for (step, span) in pending.into_iter().rev() {
+            let kind = match step {
+                Step::Unary(op, op_span, postfix) => ExpressionKind::Unary {
+                    op,
+                    op_span,
+                    expr: crate::ast::nodes::UnaryOperand::new(expr),
+                    postfix,
+                },
+                Step::Field(field) => ExpressionKind::FieldAccess {
+                    expr: Box::new(expr),
+                    field,
+                },
+                Step::Index(index) => ExpressionKind::ListAccess {
+                    expr: Box::new(expr),
+                    index: Box::new(self.lower_expression_at(index)?),
+                },
+                Step::Call(arguments) => ExpressionKind::Call {
+                    func: Box::new(expr),
+                    args: arguments
+                        .into_iter()
+                        .map(|range| self.lower_expression_at(range))
+                        .collect::<Result<_, _>>()?,
+                },
+            };
+            expr = ExpressionNode { kind, span };
+        }
+        Ok(expr)
+    }
+
     fn lower_expression_node(&self, node: &SyntaxNode) -> Result<ExpressionNode, SyntaxLowerError> {
         let data = node
             .data
@@ -1060,18 +1191,6 @@ impl SyntaxTree {
             | AstLoweringData::IfExpression { ast_span, .. }
             | AstLoweringData::MatchExpression { ast_span, .. } => {
                 self.span_for_range(*ast_span)?
-            }
-            AstLoweringData::Unary {
-                operator,
-                operand,
-                postfix,
-            } => {
-                let range = if *postfix {
-                    ByteRange::new(operand.start, operator.end)
-                } else {
-                    ByteRange::new(operator.start, operand.end)
-                };
-                self.span_for_range(range)?
             }
             AstLoweringData::Binary { left, right, .. } => {
                 self.span_for_range(ByteRange::new(left.start, right.end))?
@@ -1106,26 +1225,6 @@ impl SyntaxTree {
                     _ => return Err(SyntaxLowerError::MissingToken(token.range())),
                 };
                 Ok(ExpressionNode { kind, span })
-            }
-            AstLoweringData::Unary {
-                operator,
-                operand,
-                postfix,
-            } => {
-                let op_token = self.token_for_range(*operator)?.token();
-                let op_span = self.span_for_range(*operator)?;
-                let expr = self.lower_expression_at(*operand)?;
-                let op = UnaryOp::parse(op_token)
-                    .map_err(|_| SyntaxLowerError::MissingToken(*operator))?;
-                Ok(ExpressionNode {
-                    kind: ExpressionKind::Unary {
-                        op,
-                        op_span,
-                        expr: Box::new(expr),
-                        postfix: *postfix,
-                    },
-                    span,
-                })
             }
             AstLoweringData::Binary {
                 operator,
@@ -1162,13 +1261,7 @@ impl SyntaxTree {
                 ..
             } => {
                 let body_statement = self.lower_statement_at(*body)?;
-                let body = match body_statement {
-                    StatementNode {
-                        kind: StatementKind::Block(statements),
-                        ..
-                    } => statements,
-                    statement => vec![statement],
-                };
+                let body = body_statement.into_block_or_single();
                 Ok(ExpressionNode {
                     kind: ExpressionKind::Lambda {
                         params: parameters
@@ -1267,36 +1360,6 @@ impl SyntaxTree {
                         .map(|range| self.lower_expression_at(*range))
                         .collect::<Result<_, _>>()?,
                 ),
-                span,
-            }),
-            AstLoweringData::Call { callee, arguments } => Ok(ExpressionNode {
-                kind: ExpressionKind::Call {
-                    func: Box::new(self.lower_expression_at(*callee)?),
-                    args: arguments
-                        .iter()
-                        .map(|range| self.lower_expression_at(*range))
-                        .collect::<Result<_, _>>()?,
-                },
-                span,
-            }),
-            AstLoweringData::FieldAccess { base, field } => {
-                let field_token = self.token_for_range(*field)?;
-                let TokenType::Id(field_name) = field_token.kind() else {
-                    return Err(SyntaxLowerError::MissingToken(*field));
-                };
-                Ok(ExpressionNode {
-                    kind: ExpressionKind::FieldAccess {
-                        expr: Box::new(self.lower_expression_at(*base)?),
-                        field: field_name.clone(),
-                    },
-                    span,
-                })
-            }
-            AstLoweringData::Index { base, index } => Ok(ExpressionNode {
-                kind: ExpressionKind::ListAccess {
-                    expr: Box::new(self.lower_expression_at(*base)?),
-                    index: Box::new(self.lower_expression_at(*index)?),
-                },
                 span,
             }),
             AstLoweringData::Generic { target, arguments } => {
@@ -1527,16 +1590,13 @@ impl SyntaxTree {
                 ..
             } => {
                 let then_statement = self.lower_statement_at(*then_block)?;
-                let StatementKind::Block(then_block) = then_statement.kind else {
+                let StatementKind::Block(then_block) = then_statement.into_kind() else {
                     return Err(SyntaxLowerError::MissingContext(*then_block));
                 };
                 let else_block = else_branch
                     .map(|range| {
                         let statement = self.lower_statement_at(range)?;
-                        match statement.kind {
-                            StatementKind::Block(statements) => Ok(statements),
-                            _ => Ok(vec![statement]),
-                        }
+                        Ok(statement.into_block_or_single())
                     })
                     .transpose()?;
                 StatementKind::If {
@@ -1549,7 +1609,7 @@ impl SyntaxTree {
                 condition, body, ..
             } => {
                 let statement = self.lower_statement_at(*body)?;
-                let StatementKind::Block(body) = statement.kind else {
+                let StatementKind::Block(body) = statement.into_kind() else {
                     return Err(SyntaxLowerError::MissingContext(*body));
                 };
                 StatementKind::While {
@@ -1573,7 +1633,7 @@ impl SyntaxTree {
                 };
                 let body_statement = self.lower_statement_at(*body)?;
                 let body = if *body_is_block {
-                    let StatementKind::Block(statements) = body_statement.kind else {
+                    let StatementKind::Block(statements) = body_statement.into_kind() else {
                         return Err(SyntaxLowerError::MissingContext(*body));
                     };
                     statements
@@ -1626,7 +1686,7 @@ impl SyntaxTree {
         };
         let body_range = *body;
         let body_statement = self.lower_statement_at(body_range)?;
-        let StatementKind::Block(body) = body_statement.kind else {
+        let StatementKind::Block(body) = body_statement.into_kind() else {
             return Err(SyntaxLowerError::MissingContext(body_range));
         };
         Ok(AstNode::Test {
@@ -1864,13 +1924,7 @@ impl SyntaxTree {
             }]
         } else {
             let body_statement = self.lower_statement_at(*body)?;
-            match body_statement {
-                StatementNode {
-                    kind: StatementKind::Block(statements),
-                    ..
-                } => statements,
-                statement => vec![statement],
-            }
+            body_statement.into_block_or_single()
         };
         Ok(MatchArm {
             pattern: self.lower_pattern_at(*pattern)?,
@@ -2067,7 +2121,7 @@ impl SyntaxTree {
             .transpose()?;
         let body = if let Some(range) = body {
             let statement = self.lower_statement_at(*range)?;
-            let StatementKind::Block(statements) = statement.kind else {
+            let StatementKind::Block(statements) = statement.into_kind() else {
                 return Err(SyntaxLowerError::MissingContext(*range));
             };
             statements
@@ -2395,18 +2449,20 @@ fn count_line_breaks(text: &str) -> usize {
 }
 
 fn collect_test_nodes<'a>(node: &'a SyntaxNode, found: &mut Vec<&'a SyntaxNode>) {
-    if node
-        .data
-        .as_ref()
-        .is_some_and(|data| matches!(data, AstLoweringData::Test { .. }))
-    {
-        found.push(node);
-        return;
-    }
-    for child in &node.children {
-        if let SyntaxElement::Node(child) = child {
-            collect_test_nodes(child, found);
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if node
+            .data
+            .as_ref()
+            .is_some_and(|data| matches!(data, AstLoweringData::Test { .. }))
+        {
+            found.push(node);
+            continue;
         }
+        pending.extend(node.children.iter().rev().filter_map(|child| match child {
+            SyntaxElement::Node(child) => Some(child.as_ref()),
+            SyntaxElement::Token(_) => None,
+        }));
     }
 }
 
@@ -2434,7 +2490,7 @@ fn build_tree(
     root_range: ByteRange,
     tokens: &[SyntaxToken],
     mut events: Vec<SyntaxNodeEvent>,
-) -> SyntaxNode {
+) -> Option<SyntaxNode> {
     let mut markers = Vec::with_capacity(events.len() * 2 + tokens.len());
     collect_event_markers(root_range, &events, &mut markers);
     collect_token_markers(root_range, tokens, &mut markers);
@@ -2459,7 +2515,7 @@ fn build_tree(
             &mut active_position,
         );
     }
-    finish_tree_node(0, &mut nodes)
+    finish_tree_node(&mut nodes)
 }
 
 fn collect_event_markers(
@@ -2586,34 +2642,45 @@ fn pop_tree_node(
     }
 }
 
-// Building the public tree recursively from the node arena preserves event
-// nesting while making token traversal linear in the output size.
-fn finish_tree_node(index: usize, nodes: &mut [PendingNode]) -> SyntaxNode {
-    let kind = nodes[index].kind;
-    let range = nodes[index].range;
-    let data = nodes[index].data.take();
-    let pending_children = std::mem::take(&mut nodes[index].children);
-    let children = pending_children
-        .into_iter()
-        .map(|child| match child {
-            PendingElement::Node(child_index) => {
-                SyntaxElement::Node(Box::new(finish_tree_node(child_index, nodes)))
-            }
-            PendingElement::Token(token_index) => SyntaxElement::Token(token_index),
-        })
-        .collect();
-    SyntaxNode {
-        kind,
-        range,
-        data,
-        children,
+fn finish_tree_node(nodes: &mut [PendingNode]) -> Option<SyntaxNode> {
+    let mut finished: Vec<Option<SyntaxNode>> = (0..nodes.len()).map(|_| None).collect();
+    for index in (0..nodes.len()).rev() {
+        let node = &mut nodes[index];
+        let mut children = Vec::with_capacity(node.children.len());
+        for child in std::mem::take(&mut node.children) {
+            children.push(match child {
+                PendingElement::Node(child_index) => {
+                    SyntaxElement::Node(Box::new(finished.get_mut(child_index)?.take()?))
+                }
+                PendingElement::Token(token_index) => SyntaxElement::Token(token_index),
+            });
+        }
+        finished[index] = Some(SyntaxNode {
+            kind: node.kind,
+            range: node.range,
+            data: node.data.take(),
+            children,
+        });
     }
+    finished.get_mut(0)?.take()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lexer::Span;
+
+    #[test]
+    fn incomplete_pending_tree_returns_an_error() {
+        let mut nodes = vec![PendingNode {
+            kind: SyntaxKind::Root,
+            range: ByteRange::new(0, 1),
+            event_index: None,
+            data: None,
+            children: vec![PendingElement::Node(1)],
+        }];
+        assert!(finish_tree_node(&mut nodes).is_none());
+    }
 
     #[test]
     fn syntax_tree_keeps_raw_token_text_and_nested_context() {
@@ -2773,31 +2840,96 @@ mod tests {
         let tuple = lower_data("auto x = (1, 2)", |data| {
             matches!(data, AstLoweringData::Tuple { .. })
         });
-        assert!(matches!(tuple.kind, ExpressionKind::TupleLiteral(values) if values.len() == 2));
+        assert!(matches!(&tuple.kind, ExpressionKind::TupleLiteral(values) if values.len() == 2));
 
         let list = lower_data("auto x = [1, 2]", |data| {
             matches!(data, AstLoweringData::List { .. })
         });
-        assert!(matches!(list.kind, ExpressionKind::ListLiteral(values) if values.len() == 2));
+        assert!(matches!(&list.kind, ExpressionKind::ListLiteral(values) if values.len() == 2));
 
         let empty_list = lower_data("auto x = []", |data| {
             matches!(data, AstLoweringData::List { .. })
         });
         assert!(
-            matches!(empty_list.kind, ExpressionKind::ListLiteral(values) if values.is_empty())
+            matches!(&empty_list.kind, ExpressionKind::ListLiteral(values) if values.is_empty())
         );
 
         let set = lower_data("auto x = {1, 2}", |data| {
             matches!(data, AstLoweringData::Set { .. })
         });
-        assert!(matches!(set.kind, ExpressionKind::SetLiteral(values) if values.len() == 2));
+        assert!(matches!(&set.kind, ExpressionKind::SetLiteral(values) if values.len() == 2));
 
         let map = lower_data("auto x = {1: 2}", |data| {
             matches!(data, AstLoweringData::Map { .. })
         });
         assert!(
-            matches!(map.kind, ExpressionKind::MapLiteral { entries, .. } if entries.len() == 1)
+            matches!(&map.kind, ExpressionKind::MapLiteral { entries, .. } if entries.len() == 1)
         );
+    }
+
+    #[test]
+    fn prefix_and_postfix_chains_keep_spans_and_order() {
+        let prefix = lower_data(
+            "auto x = !!!true",
+            |data| matches!(data, AstLoweringData::Unary { postfix: false, operator, .. } if operator.start == 9),
+        );
+        let mut current = &prefix;
+        for start in 9..12 {
+            let ExpressionKind::Unary {
+                op,
+                op_span,
+                expr,
+                postfix,
+            } = &current.kind
+            else {
+                panic!("expected a prefix operator");
+            };
+            assert_eq!(*op, UnaryOp::Not);
+            assert!(!postfix);
+            assert_eq!(op_span.byte_range, Some(ByteRange::new(start, start + 1)));
+            current = expr;
+        }
+        assert!(matches!(
+            current.kind,
+            ExpressionKind::Literal(LiteralNode::Boolean(true))
+        ));
+
+        let postfix_source = "auto x = n.field[0].other";
+        let postfix = lower_data(
+            postfix_source,
+            |data| matches!(data, AstLoweringData::FieldAccess { field, .. } if field.end == postfix_source.len()),
+        );
+        let ExpressionKind::FieldAccess { expr, field } = &postfix.kind else {
+            panic!("expected outer field access");
+        };
+        assert_eq!(field, "other");
+        assert_eq!(
+            postfix.span.byte_range,
+            Some(ByteRange::new(9, postfix_source.len()))
+        );
+        assert!(matches!(expr.kind, ExpressionKind::ListAccess { .. }));
+    }
+
+    #[test]
+    fn bounded_prefix_and_postfix_chains_parse_and_lower() {
+        let prefix = format!("auto x = {}true", "!".repeat(128));
+        let parsed = parse_source(&prefix);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let _ = crate::muxdoc::DocIndex::from_tree(&parsed.tree);
+        assert!(parsed.lower().is_ok());
+
+        let postfix = format!("auto x = n{}", ".field".repeat(128));
+        let parsed = parse_source(&postfix);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let _ = crate::muxdoc::DocIndex::from_tree(&parsed.tree);
+        assert!(parsed.lower().is_ok());
+
+        let incomplete = parse_source("auto x = !!!");
+        assert!(incomplete.errors.iter().any(|error| matches!(
+            error,
+            FrontendError::Parser(error)
+                if error.code == crate::diagnostic::DiagnosticCode::ParseExpectedExpression
+        )));
     }
 
     #[test]
@@ -2924,13 +3056,13 @@ mod tests {
         let call = lower_data("auto x = foo(1, 2)", |data| {
             matches!(data, AstLoweringData::Call { .. })
         });
-        assert!(matches!(call.kind, ExpressionKind::Call { args, .. } if args.len() == 2));
+        assert!(matches!(&call.kind, ExpressionKind::Call { args, .. } if args.len() == 2));
 
         let field = lower_data("auto x = value.field", |data| {
             matches!(data, AstLoweringData::FieldAccess { .. })
         });
         assert!(
-            matches!(field.kind, ExpressionKind::FieldAccess { field, .. } if field == "field")
+            matches!(&field.kind, ExpressionKind::FieldAccess { field, .. } if field == "field")
         );
 
         let index = lower_data("auto x = values[0]", |data| {
@@ -3102,7 +3234,7 @@ mod tests {
             matches!(data, AstLoweringData::Generic { .. })
         });
         assert!(
-            matches!(generic.kind, ExpressionKind::GenericType(name, args)
+            matches!(&generic.kind, ExpressionKind::GenericType(name, args)
             if name == "Box" && matches!(args.as_slice(), [TypeNode { kind: TypeKind::List(element), .. }]
                 if matches!(element.kind, TypeKind::Primitive(PrimitiveType::Int))))
         );
@@ -3166,7 +3298,7 @@ mod tests {
                 }
             )
         });
-        assert!(matches!(auto.kind, StatementKind::AutoDecl(name, _, _)
+        assert!(matches!(&auto.kind, StatementKind::AutoDecl(name, _, _)
             if name == "x"));
 
         let typed = lower_statement_data("int x = 1", |data| {
@@ -3178,7 +3310,7 @@ mod tests {
                 }
             )
         });
-        assert!(matches!(typed.kind, StatementKind::TypedDecl(name, _, _)
+        assert!(matches!(&typed.kind, StatementKind::TypedDecl(name, _, _)
             if name == "x"));
 
         let uninitialized = lower_statement_data("int x", |data| {
@@ -3191,7 +3323,7 @@ mod tests {
             )
         });
         assert!(
-            matches!(uninitialized.kind, StatementKind::UninitDecl(name, _)
+            matches!(&uninitialized.kind, StatementKind::UninitDecl(name, _)
             if name == "x")
         );
 
@@ -3204,8 +3336,10 @@ mod tests {
                 }
             )
         });
-        assert!(matches!(constant.kind, StatementKind::ConstDecl(name, _, _)
-            if name == "x"));
+        assert!(
+            matches!(&constant.kind, StatementKind::ConstDecl(name, _, _)
+            if name == "x")
+        );
 
         let broke = lower_statement_data("while true { break }", |data| {
             matches!(data, AstLoweringData::BreakStatement { .. })
@@ -3244,7 +3378,7 @@ mod tests {
             .tree
             .lower_statement(node)
             .expect("lower nested block");
-        let StatementKind::Block(statements) = block.kind else {
+        let StatementKind::Block(statements) = block.into_kind() else {
             panic!("expected outer block");
         };
         assert_eq!(statements.len(), 1);
@@ -3265,7 +3399,7 @@ mod tests {
             then_block,
             else_block,
             ..
-        } = if_statement.kind
+        } = &if_statement.kind
         else {
             panic!("expected if statement");
         };
@@ -3290,7 +3424,7 @@ mod tests {
         let StatementKind::If {
             else_block: Some(else_block),
             ..
-        } = else_if.kind
+        } = &else_if.kind
         else {
             panic!("expected else-if branch");
         };
@@ -3306,7 +3440,7 @@ mod tests {
             matches!(data, AstLoweringData::WhileStatement { .. })
         });
         assert!(
-            matches!(while_statement.kind, StatementKind::While { body, .. }
+            matches!(&while_statement.kind, StatementKind::While { body, .. }
             if matches!(body.as_slice(), [StatementNode { kind: StatementKind::Break, .. }]))
         );
 
@@ -3314,14 +3448,14 @@ mod tests {
             matches!(data, AstLoweringData::ForStatement { .. })
         });
         assert!(
-            matches!(for_block.kind, StatementKind::For { var, body, .. }
+            matches!(&for_block.kind, StatementKind::For { var, body, .. }
             if var == "x" && matches!(body.as_slice(), [StatementNode { kind: StatementKind::AutoDecl(..), .. }]))
         );
 
         let for_single = lower_statement_data("for int x in values return x", |data| {
             matches!(data, AstLoweringData::ForStatement { .. })
         });
-        assert!(matches!(for_single.kind, StatementKind::For { body, .. }
+        assert!(matches!(&for_single.kind, StatementKind::For { body, .. }
             if matches!(body.as_slice(), [StatementNode { kind: StatementKind::Return(Some(_)), .. }])));
     }
 
@@ -3330,7 +3464,7 @@ mod tests {
         let statement = lower_statement_data("for int _ in range(0, 6) {}", |data| {
             matches!(data, AstLoweringData::ForStatement { .. })
         });
-        assert!(matches!(statement.kind, StatementKind::For { var, .. } if var == "_"));
+        assert!(matches!(&statement.kind, StatementKind::For { var, .. } if var == "_"));
     }
 
     #[test]
@@ -3525,7 +3659,7 @@ mod tests {
                 .tree
                 .lower_statement(node)
                 .unwrap_or_else(|error| panic!("{source}: lower import statement: {error}"));
-            let StatementKind::Import { module_path, spec } = lowered.kind else {
+            let StatementKind::Import { module_path, spec } = lowered.into_kind() else {
                 panic!("expected import statement");
             };
             (module_path, spec)
