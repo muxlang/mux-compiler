@@ -133,10 +133,10 @@ else
     $1 == "cmd" { is_rpath = ($2 == "LC_RPATH") }
     is_rpath && $1 == "path" { print $2 }
   ')"
-  if printf '%s\n' "$binary_rpaths" | grep -Fxq '@executable_path/../lib'; then
+  if grep -Fxq '@executable_path/../lib' <<< "$binary_rpaths"; then
     install_name_tool -delete_rpath "@executable_path/../lib" "$binary"
   fi
-  if ! printf '%s\n' "$binary_rpaths" | grep -Fxq '@executable_path'; then
+  if ! grep -Fxq '@executable_path' <<< "$binary_rpaths"; then
     install_name_tool -add_rpath "@executable_path" "$binary"
   fi
   resign "$binary"
